@@ -13,6 +13,7 @@ endif()
 add_library(main SHARED runtime_probe.cpp guest_probe.cpp "${SDK}/cmake/rexglue_host_alloc_stub.cpp")
 target_include_directories(main PRIVATE
   "${SDK}/include"
+  "${SDK}/tests/unit/gpu"
   "${SDK}/out/build/android-arm64/include"
   "${SDK}/thirdparty/sdl3/include"
   "${SDK}/thirdparty/Vulkan-Headers/include"

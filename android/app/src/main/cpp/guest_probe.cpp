@@ -8,6 +8,11 @@
 #include <rex/driver_module.h>
 #include <rex/gpu/graphics_driver.h>
 #include <rex/gpu/graphics_system.h>
+#include <rex/gpu/xenos_graphics_driver.h>
+#include <rex/xenos/format.h>
+#include <rex/xenos/packet.h>
+#include <rex/xenos/register.h>
+#include "fake_title_context.h"
 
 #include <rex/init.h>
 #include <rex/filesystem/file_system_factory.h>
@@ -20,7 +25,10 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <memory>
+#include <thread>
+#include <utility>
 #include <stdexcept>
 #include <string>
 
@@ -104,10 +112,9 @@ void CheckVfs() {
     GuestLog("PASS VFS memory mount create/write/read/delete");
 }
 
-void CheckGuestMemoryAndDispatch() {
+void CheckGuestMemoryAndDispatch(rex::kernel::GuestAddressSpace& memory) {
     using namespace rex::kernel;
     GuestLog("START GuestAddressSpace::Initialize");
-    GuestAddressSpace memory;
     Require(memory.Initialize(), "GuestAddressSpace::Initialize failed");
     Require(memory.GetVirtualMembase() != nullptr && memory.GetPhysicalMembase() != nullptr,
             "guest memory bases unavailable");
@@ -175,7 +182,89 @@ struct ActiveDriver {
     ~ActiveDriver() { if (driver) driver->Shutdown(); }
 };
 
-void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink) {
+// Reuse the SDK's synthetic title fixture, not a guest executable.
+struct AttachedTitleGuard {
+    rex::gpu::IXenosGraphicsDriver& graphics;
+    ~AttachedTitleGuard() { graphics.DetachTitle(); }
+};
+
+struct PhysicalAllocationGuard {
+    rex::kernel::GuestAddressSpace& memory;
+    rex::u32 allocation;
+    ~PhysicalAllocationGuard() { memory.SystemHeapFree(allocation); }
+};
+
+void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
+                    rex::kernel::GuestAddressSpace& memory) {
+    using namespace rex;
+    GuestLog("START Xenos Vulkan command processor synthetic ring");
+    const u32 allocation = memory.SystemHeapAlloc(0x2000, 0x1000,
+                                                   kernel::kSystemHeapPhysical);
+    Require(allocation != 0, "Xenos ring physical allocation");
+    PhysicalAllocationGuard allocation_guard{memory, allocation};
+    const u32 ring = memory.GetPhysicalAddress(allocation);
+    const u32 writeback = ring + 0x1000;
+    const u32 target = ring + 0x1100;
+    auto put = [&](u32 address, u32 value) {
+        memory.TranslatePhysical<be_u32*>(address)->Store(value, std::memory_order_release);
+    };
+    auto get = [&](u32 address) -> u32 {
+        return memory.TranslatePhysical<const be_u32*>(address)->Load(std::memory_order_acquire);
+    };
+    put(writeback, 0);
+    for (u32 offset = 0; offset < 16; offset += 4) {
+        put(target + offset, 0);
+    }
+
+    rex::test::FakeTitleContext title(memory);
+    // Even a partially failed attachment must be cleaned up before title or
+    // memory is destroyed.
+    AttachedTitleGuard attached{graphics};
+    RequireResult(graphics.AttachTitle(TitleInfo{}, title, title, title),
+                  "Xenos Vulkan AttachTitle / command processor initialization");
+    GuestLog("PASS Xenos Vulkan command processor initialized");
+
+    graphics.InitializeRingBuffer(ring, 9); // 512 quadwords = 4096 bytes.
+    graphics.EnableReadPointerWriteBack(writeback, 6);
+    constexpr u32 swap = std::to_underlying(xenos::Endian::k8in32);
+    u32 wptr = 0;
+    auto submit = [&](u32 destination, u32 value, u32 fence) {
+        // Original synthetic data sent via real GPU register / packet handling.
+        const u32 packets[] = {
+            xenos::BuildPacketType3(xenos::PM4_MEM_WRITE, 2),
+            destination | swap,
+            value,
+            xenos::BuildPacketType3(xenos::PM4_EVENT_WRITE_SHD, 3),
+            0,
+            (destination + 4) | swap,
+            fence,
+        };
+        for (u32 word : packets) {
+            put(ring + 4 * wptr++, word);
+        }
+        graphics.WriteRegister(std::to_underlying(xenos::Register::CP_RB_WPTR), wptr);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (get(writeback) != wptr && std::chrono::steady_clock::now() < deadline) {
+            SDL_PumpEvents();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        __android_log_print(ANDROID_LOG_INFO, kTag,
+            "Xenos ring: wptr=%u rptr=%u mem=%08x fence=%08x",
+            wptr, get(writeback), get(destination), get(destination + 4));
+        Require(get(writeback) == wptr, "Xenos ring read-pointer writeback timeout");
+        Require(get(destination) == value, "Xenos PM4_MEM_WRITE mismatch");
+        Require(get(destination + 4) == fence, "Xenos PM4_EVENT_WRITE_SHD mismatch");
+    };
+    submit(target, 0x51A7B10Cu, 0x7E570001u);
+    GuestLog("PASS Xenos PM4 MEM_WRITE, EVENT_WRITE_SHD and read-pointer writeback");
+    submit(target + 8, 0xA13C52D4u, 0x7E570002u);
+    Require(get(target) == 0x51A7B10Cu && get(target + 4) == 0x7E570001u,
+            "Xenos second submission corrupted first result");
+    GuestLog("PASS Xenos second ring submission and preserved guest memory");
+}
+
+void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink,
+                     rex::kernel::GuestAddressSpace& memory) {
     GuestLog("START Xenos Vulkan driver probe");
     sink.xenos_presented.store(false, std::memory_order_relaxed);
     Require(window != nullptr, "missing SDL window for Xenos");
@@ -235,6 +324,7 @@ void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink) {
     Require(sink.xenos_presented.load(std::memory_order_relaxed),
             "Xenos Vulkan: no successful vkQueuePresentKHR observed");
     GuestLog("PASS Xenos Vulkan swapchain presentation");
+    CheckXenosRing(*graphics->AsXenos(), memory);
 }
 } // namespace
 
@@ -250,7 +340,8 @@ void RunGuestProbe(SDL_Window* window) {
     RequireResult(rex::Init(config), "ReXGlue Init");
     GuestLog("PASS SDK module loader (filesystem, graphics, Xenos Vulkan)");
     CheckVfs();
-    CheckGuestMemoryAndDispatch();
-    CheckXenosVulkan(window, sink);
-    GuestLog("ALL PASS ReXGlue guest and Xenos probe");
+    rex::kernel::GuestAddressSpace memory;
+    CheckGuestMemoryAndDispatch(memory);
+    CheckXenosVulkan(window, sink, memory);
+    GuestLog("ALL PASS ReXGlue guest and Xenos ring probe");
 }
