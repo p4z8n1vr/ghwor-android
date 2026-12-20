@@ -13,6 +13,8 @@
 #include <string>
 #include <vector>
 
+void RunGuestProbe();
+
 namespace {
 constexpr const char* kTag = "GHWOR";
 void log(const char* value) { __android_log_print(ANDROID_LOG_INFO, kTag, "%s", value); }
@@ -304,9 +306,10 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
             check(audio != 0, SDL_GetError());
             SDL_CloseAudioDevice(audio);
             log("PASS SDL audio device");
+            RunGuestProbe();
             log("ALL PASS Android APK runtime probe");
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Runtime test",
-                                     "SDL3, Vulkan presentation and audio passed.", probe.window);
+                                     "SDL3, Vulkan, audio, guest memory, PPC ABI and VFS passed.", probe.window);
         } catch (const std::exception& error) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "FAIL %s", error.what());
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Runtime test failed",

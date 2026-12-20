@@ -10,7 +10,7 @@ set(RUNTIME "${SDK}/out/android-arm64")
 if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
   message(FATAL_ERROR "This host requires Android ARM64")
 endif()
-add_library(main SHARED runtime_probe.cpp "${SDK}/cmake/rexglue_host_alloc_stub.cpp")
+add_library(main SHARED runtime_probe.cpp guest_probe.cpp "${SDK}/cmake/rexglue_host_alloc_stub.cpp")
 target_include_directories(main PRIVATE
   "${SDK}/include"
   "${SDK}/out/build/android-arm64/include"
@@ -24,4 +24,4 @@ target_compile_definitions(main PRIVATE REX_PHYSICAL_OFFSET_IN_CODE=0)
 target_compile_options(main PRIVATE -fno-char8_t -ffp-model=strict -Wall -Wextra)
 target_link_directories(main PRIVATE "${RUNTIME}")
 # Gradle stages the SDK libraries into jniLibs, so no duplicate imported targets.
-target_link_libraries(main PRIVATE rexbase SDL3 vulkan log android dl)
+target_link_libraries(main PRIVATE rexbase rexkernel rexppc SDL3 vulkan log android dl)
