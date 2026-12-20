@@ -162,6 +162,11 @@ gpu::Surface::TypeFlags VulkanPresenter::GetSurfaceTypesSupportedByInstance(
     type_flags |= gpu::Surface::kTypeFlagCAMetalLayer;
   }
 #endif
+#if REX_PLATFORM_ANDROID
+  if (instance_extensions.ext_KHR_android_surface) {
+    type_flags |= gpu::Surface::kTypeFlagAndroidWindow;
+  }
+#endif
   return type_flags;
 }
 
@@ -307,6 +312,21 @@ VulkanPresenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(
         surface_create_info.display = static_cast<wl_display*>(wayland_surface.GetDisplay());
         surface_create_info.surface = static_cast<wl_surface*>(wayland_surface.GetHWND());
         vulkan_surface_create_result = ifn.vkCreateWaylandSurfaceKHR(
+            instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
+      } break;
+#endif
+#if REX_PLATFORM_ANDROID
+      case gpu::Surface::kTypeIndexAndroidWindow: {
+        const auto& native_surface = static_cast<const gpu::NativeSurface&>(new_surface);
+        auto* window = static_cast<ANativeWindow*>(native_surface.GetWindow().window);
+        if (!window) {
+          REXUI_FAIL(SurfacePaintConnectResult::kFailureSurfaceUnusable,
+                     "VulkanPresenter: No Android native window");
+        }
+        VkAndroidSurfaceCreateInfoKHR surface_create_info{};
+        surface_create_info.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+        surface_create_info.window = window;
+        vulkan_surface_create_result = ifn.vkCreateAndroidSurfaceKHR(
             instance, &surface_create_info, nullptr, &paint_context_.vulkan_surface);
       } break;
 #endif
@@ -610,6 +630,13 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
   image_extent.height = std::min(std::max(std::min(height, max_framebuffer_extent.height),
                                           surface_capabilities.minImageExtent.height),
                                  surface_capabilities.maxImageExtent.height);
+#if REX_PLATFORM_ANDROID
+  // Android may report a fixed native surface extent.
+  if (surface_capabilities.currentExtent.width != UINT32_MAX &&
+      surface_capabilities.currentExtent.height != UINT32_MAX) {
+    image_extent = surface_capabilities.currentExtent;
+  }
+#endif
   if (!image_extent.width || !image_extent.height ||
       image_extent.width > max_framebuffer_extent.width ||
       image_extent.height > max_framebuffer_extent.height) {
@@ -647,12 +674,14 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     return VK_NULL_HANDLE;
   }
 
+#if !REX_PLATFORM_ANDROID
   if (!(surface_capabilities.supportedTransforms &
         (VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR))) {
     REXUI_FAIL(VK_NULL_HANDLE,
                "VulkanPresenter: The surface doesn't support identity or "
                "window-system-controlled transform");
   }
+#endif
 
   std::vector<VkSurfaceFormatKHR> surface_formats;
   VkResult surface_formats_get_result;
@@ -780,10 +809,18 @@ VkSwapchainKHR VulkanPresenter::PaintContext::CreateSwapchainForVulkanSurface(
     swapchain_create_info.queueFamilyIndexCount = 0;
     swapchain_create_info.pQueueFamilyIndices = nullptr;
   }
+#if REX_PLATFORM_ANDROID
+  // The window is allowed to expose only its current orientation.
+  swapchain_create_info.preTransform =
+      (surface_capabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
+          ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
+          : surface_capabilities.currentTransform;
+#else
   swapchain_create_info.preTransform =
       (surface_capabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
           ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
           : VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
+#endif
   // Prefers opaque, then inherit, then any, as guest output writes alpha 1.
   if (surface_capabilities.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) {
     swapchain_create_info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
@@ -1389,6 +1426,13 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
     present_result = dfn.vkQueuePresentKHR(queue_acquisition.GetQueue(), &present_info);
   }
+#if REX_PLATFORM_ANDROID
+  if (!android_first_present_logged_ &&
+      (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR)) {
+    android_first_present_logged_ = true;
+    REXUI_INFO("Android Xenos Vulkan: vkQueuePresentKHR succeeded");
+  }
+#endif
   switch (present_result) {
     case VK_SUCCESS:
       return PaintResult::kPresented;

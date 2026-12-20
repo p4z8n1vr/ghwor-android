@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-void RunGuestProbe();
+void RunGuestProbe(SDL_Window* window);
 
 namespace {
 constexpr const char* kTag = "GHWOR";
@@ -40,7 +40,7 @@ struct Probe {
     VkSemaphore acquired = VK_NULL_HANDLE;
     VkSemaphore finished = VK_NULL_HANDLE;
 
-    ~Probe() {
+    void release_vulkan() {
         if (device) {
             vkDeviceWaitIdle(device);
             if (finished) vkDestroySemaphore(device, finished, nullptr);
@@ -54,6 +54,20 @@ struct Probe {
         }
         if (surface) SDL_Vulkan_DestroySurface(instance, surface, nullptr);
         if (instance) vkDestroyInstance(instance, nullptr);
+        instance = VK_NULL_HANDLE;
+        surface = VK_NULL_HANDLE;
+        device = VK_NULL_HANDLE;
+        swapchain = VK_NULL_HANDLE;
+        view = VK_NULL_HANDLE;
+        pass = VK_NULL_HANDLE;
+        framebuffer = VK_NULL_HANDLE;
+        pool = VK_NULL_HANDLE;
+        acquired = VK_NULL_HANDLE;
+        finished = VK_NULL_HANDLE;
+    }
+
+    ~Probe() {
+        release_vulkan();
         if (window) SDL_DestroyWindow(window);
     }
 
@@ -306,10 +320,12 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
             check(audio != 0, SDL_GetError());
             SDL_CloseAudioDevice(audio);
             log("PASS SDL audio device");
-            RunGuestProbe();
+            // Do not attach two Vulkan swapchains to the same Android window.
+            probe.release_vulkan();
+            RunGuestProbe(probe.window);
             log("ALL PASS Android APK runtime probe");
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Runtime test",
-                                     "SDL3, Vulkan, audio, guest memory, PPC ABI and VFS passed.", probe.window);
+                                     "SDL3, audio, guest memory, PPC ABI, VFS and Xenos Vulkan presentation passed.", probe.window);
         } catch (const std::exception& error) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "FAIL %s", error.what());
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Runtime test failed",

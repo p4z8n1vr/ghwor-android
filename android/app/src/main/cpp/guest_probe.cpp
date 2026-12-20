@@ -1,5 +1,13 @@
 // Asset-free SDK smoke test. The PPC function below is a synthetic fixture.
 #include <android/log.h>
+#include <android/native_window.h>
+#include <SDL3/SDL.h>
+
+#include <rex/app_info.h>
+#include <rex/driver_context.h>
+#include <rex/driver_module.h>
+#include <rex/gpu/graphics_driver.h>
+#include <rex/gpu/graphics_system.h>
 
 #include <rex/init.h>
 #include <rex/filesystem/file_system_factory.h>
@@ -11,6 +19,8 @@
 #include <rex/ppc/context.h>
 
 #include <array>
+#include <atomic>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -33,7 +43,12 @@ void RequireResult(const rex::Result<T>& result, const char* operation) {
 }
 
 struct LogcatSink final : rex::log::ILogSink {
+    std::atomic_bool xenos_presented{false};
     void Write(const rex::log::Message& m) override {
+        if (m.text.find("Android Xenos Vulkan: vkQueuePresentKHR succeeded") !=
+            std::string_view::npos) {
+            xenos_presented.store(true, std::memory_order_relaxed);
+        }
         __android_log_print(ANDROID_LOG_INFO, kTag, "SDK [%.*s] %.*s",
             static_cast<int>(m.category.size()), m.category.empty() ? "" : m.category.data(),
             static_cast<int>(m.text.size()), m.text.empty() ? "" : m.text.data());
@@ -137,18 +152,105 @@ void CheckGuestMemoryAndDispatch() {
     Require(memory.DestroyFunctionTable(kCode), "release synthetic function table");
     memory.SystemHeapFree(allocation);
 }
+
+class ProbeAppInfo final : public rex::IModule, public rex::IAppInfo {
+public:
+    REX_MODULE_SERVES(rex::IAppInfo)
+    std::string_view GetName() const override { return "android-runtime-probe"; }
+    std::string_view GetAppName() const override { return "Runtime probe"; }
+    const rex::AppSysRequirements& GetRequirements() const override { return requirements_; }
+    rex::Result<void> Connect(rex::IInterfaceFactory&) override { return {}; }
+    void Disconnect() override {}
+    rex::Result<void> Init() override { return {}; }
+    void Shutdown() override {}
+    rex::IInterface* QueryInterface(std::string_view name, rex::u32 version) override {
+        return rex::FindModuleInterface<rex::IAppInfo>(*this, name, version);
+    }
+private:
+    rex::AppSysRequirements requirements_{};
+};
+
+struct ActiveDriver {
+    std::unique_ptr<rex::IDriver> driver;
+    ~ActiveDriver() { if (driver) driver->Shutdown(); }
+};
+
+void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink) {
+    GuestLog("START Xenos Vulkan driver probe");
+    sink.xenos_presented.store(false, std::memory_order_relaxed);
+    Require(window != nullptr, "missing SDL window for Xenos");
+    Require(rex::AppInterfaces::Get<rex::gpu::IGraphicsSystem>() != nullptr,
+            "graphics system unavailable");
+    auto* module = rex::AppInterfaces::Get<rex::IDriverModule>();
+    auto* context = rex::AppInterfaces::Get<rex::IDriverContext>();
+    Require(module != nullptr && context != nullptr, "Xenos provider / driver context missing");
+    const rex::DriverRegistration* selected = nullptr;
+    for (const auto& reg : module->GetDrivers()) {
+        if (reg.type == rex::DriverType::kGraphics && reg.family == rex::GraphicsFamily::kXenos &&
+            reg.name == "vulkan") {
+            selected = &reg;
+            break;
+        }
+    }
+    Require(selected != nullptr, "Xenos Vulkan driver registration missing");
+    GuestLog("PASS Xenos Vulkan module registration");
+
+    auto* native = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
+        SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+    Require(native != nullptr, "SDL Android native window unavailable");
+    ANativeWindow_acquire(native);
+    // Kept alive until after driver shutdown. SDL still owns the original reference.
+    std::unique_ptr<ANativeWindow, decltype(&ANativeWindow_release)> keep_window(
+        native, &ANativeWindow_release);
+
+    ActiveDriver active{selected->create()};
+    Require(active.driver != nullptr, "Xenos Vulkan driver creation");
+    RequireResult(active.driver->Initialize(*context), "Xenos Vulkan Initialize");
+    auto* graphics = static_cast<rex::gpu::IGraphicsDriver*>(active.driver.get());
+    Require(graphics->AsXenos() != nullptr, "selected driver is not Xenos");
+    GuestLog("PASS Xenos Vulkan driver Initialize");
+
+    rex::NativeWindow surface{};
+    surface.type = rex::NativeWindow::Type::kAndroid;
+    surface.window = native;
+    surface.sdl = window;
+    GuestLog("START Xenos Vulkan SetSurface (instance/device/provider/presenter)");
+    RequireResult(graphics->SetSurface(surface), "Xenos Vulkan SetSurface");
+    GuestLog("PASS Xenos Vulkan provider and presenter creation");
+
+    int width = 0, height = 0;
+    Require(SDL_GetWindowSizeInPixels(window, &width, &height) && width > 0 && height > 0,
+            "Xenos Vulkan window size");
+    graphics->ResizeSurface(static_cast<rex::u32>(width), static_cast<rex::u32>(height));
+
+    // BeginPresent alone only proves the host attached. The presenter must log
+    // a successful vkQueuePresentKHR before this test will report PASS.
+    for (int i = 0; i < 3 && !sink.xenos_presented.load(std::memory_order_relaxed); ++i) {
+        SDL_PumpEvents();
+        if (graphics->BeginPresent()) {
+            graphics->EndPresent();
+        }
+        SDL_Delay(16);
+    }
+    Require(sink.xenos_presented.load(std::memory_order_relaxed),
+            "Xenos Vulkan: no successful vkQueuePresentKHR observed");
+    GuestLog("PASS Xenos Vulkan swapchain presentation");
+}
 } // namespace
 
-void RunGuestProbe() {
+void RunGuestProbe(SDL_Window* window) {
     GuestLog("START ReXGlue guest probe");
+    ProbeAppInfo app_info;
     ShutdownGuard shutdown;
     LogcatSink sink;
     auto sink_guard = rex::GetLogger().AddSink(sink);
     rex::Config config;
-    config.modules = {"rexfilesystem"};
+    config.code_modules = {&app_info};
+    config.modules = {"rexfilesystem", "rexgpu", "rexgpu-xenos-vulkan"};
     RequireResult(rex::Init(config), "ReXGlue Init");
-    GuestLog("PASS SDK module loader (rexfilesystem)");
+    GuestLog("PASS SDK module loader (filesystem, graphics, Xenos Vulkan)");
     CheckVfs();
     CheckGuestMemoryAndDispatch();
-    GuestLog("ALL PASS ReXGlue guest probe");
+    CheckXenosVulkan(window, sink);
+    GuestLog("ALL PASS ReXGlue guest and Xenos probe");
 }

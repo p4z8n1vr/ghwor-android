@@ -435,6 +435,9 @@ class VulkanPresenter final : public Presenter {
 
   /** Touched only by painting, surface connect and disconnect, and presenter init and shutdown. */
   PaintContext paint_context_;
+#if REX_PLATFORM_ANDROID
+  bool android_first_present_logged_ = false;
+#endif
 };
 
 }  // namespace vulkan
