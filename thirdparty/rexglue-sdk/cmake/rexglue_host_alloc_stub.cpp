@@ -4,7 +4,7 @@
 #endif
 #endif
 
-#ifndef REX_HOST_ALLOC_SANITIZED
+#if !defined(REX_HOST_ALLOC_SANITIZED) && !defined(__ANDROID__)
 
 #include <cstddef>
 #include <new>
