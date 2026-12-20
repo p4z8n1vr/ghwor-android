@@ -1,11 +1,59 @@
-[submodule "thirdparty/rexglue-sdk"]
-	path = thirdparty/rexglue-sdk
-	url = https://github.com/ElGuslml/rexglue-sdk
-	branch = main
-	ignore = dirty
 [submodule "native_x_renderer"]
 	path = native_x_renderer
 	url = https://github.com/ElGuslml/NativeXRenderer.git
 [submodule "recomp_launcher"]
 	path = recomp_launcher
 	url = https://github.com/ElGuslml/RecompLauncher.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/libmspack"]
+	path = thirdparty/rexglue-sdk/thirdparty/libmspack
+	url = https://github.com/kyz/libmspack.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/glslang"]
+	path = thirdparty/rexglue-sdk/thirdparty/glslang
+	url = https://github.com/KhronosGroup/glslang.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/FFmpeg"]
+	path = thirdparty/rexglue-sdk/thirdparty/FFmpeg
+	url = https://github.com/wmarti/FFmpeg.git
+	branch = xenia-ffmpeg-canary-full
+[submodule "thirdparty/rexglue-sdk/thirdparty/tomlplusplus"]
+	path = thirdparty/rexglue-sdk/thirdparty/tomlplusplus
+	url = https://github.com/marzer/tomlplusplus.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/simde"]
+	path = thirdparty/rexglue-sdk/thirdparty/simde
+	url = https://github.com/simd-everywhere/simde.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/xxHash"]
+	path = thirdparty/rexglue-sdk/thirdparty/xxHash
+	url = https://github.com/Cyan4973/xxHash.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/catch2"]
+	path = thirdparty/rexglue-sdk/thirdparty/catch2
+	url = https://github.com/catchorg/Catch2.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/imgui"]
+	path = thirdparty/rexglue-sdk/thirdparty/imgui
+	url = https://github.com/ocornut/imgui.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/cli11"]
+	path = thirdparty/rexglue-sdk/thirdparty/cli11
+	url = https://github.com/CLIUtils/CLI11
+[submodule "thirdparty/rexglue-sdk/thirdparty/sdl3"]
+	path = thirdparty/rexglue-sdk/thirdparty/sdl3
+	url = https://github.com/libsdl-org/SDL
+	branch = release-3.4.x
+[submodule "thirdparty/rexglue-sdk/thirdparty/inja"]
+	path = thirdparty/rexglue-sdk/thirdparty/inja
+	url = https://github.com/pantor/inja.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/tracy"]
+	path = thirdparty/rexglue-sdk/thirdparty/tracy
+	url = https://github.com/wolfpld/tracy.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/excrypt"]
+	path = thirdparty/rexglue-sdk/thirdparty/excrypt
+	url = https://github.com/emoose/ExCrypt.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/spdlog"]
+	path = thirdparty/rexglue-sdk/thirdparty/spdlog
+	url = https://github.com/gabime/spdlog.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/tlsf"]
+	path = thirdparty/rexglue-sdk/thirdparty/tlsf
+	url = https://github.com/mattconte/tlsf.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/VulkanMemoryAllocator"]
+	path = thirdparty/rexglue-sdk/thirdparty/VulkanMemoryAllocator
+	url = https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git
+[submodule "thirdparty/rexglue-sdk/thirdparty/Vulkan-Headers"]
+	path = thirdparty/rexglue-sdk/thirdparty/Vulkan-Headers
+	url = https://github.com/KhronosGroup/Vulkan-Headers.git

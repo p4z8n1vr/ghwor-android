@@ -1,0 +1,57 @@
+/**
+ * @file        kernel/title_paths.h
+ *
+ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
+ *              All rights reserved.
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
+#pragma once
+
+#include <filesystem>
+#include <string>
+
+#include <rex/platform.h>
+#include <rex/setting.h>
+
+namespace rex::kernel {
+
+class REX_KERNEL_API TitlePaths final : public SettingOwner {
+ public:
+  REX_SETTING(std::filesystem::path, game_root, "",
+              "Game folder, package or disc image, mounted as game:. A folder is read only unless "
+              "game_writable is set",
+              kLockedInGame);
+  REX_SETTING(std::filesystem::path, game_vfs_overlay, "",
+              "Host folder, package or disc image laid over game: as a VFS overlay. Its files win "
+              "over the game source, empty for none",
+              kLockedInGame);
+  REX_SETTING(std::filesystem::path, game_vfs_write_overlay, "",
+              "Host folder that keeps the writes to a package or disc image game:, empty discards "
+              "them at exit",
+              kLockedInGame);
+  REX_SETTING(bool, game_writable, false,
+              "Let a folder game: take writes in place instead of being read only", kLockedInGame);
+  REX_SETTING(std::string, game_overlays, "",
+              "Folders, packages or disc images whose files shadow the game files at the same "
+              "path, separated by |, a later one winning over an earlier one, under the "
+              "other VFS overlays; a missing one is skipped",
+              kLockedInGame);
+  REX_SETTING(std::filesystem::path, update_root, "",
+              "Title update files as a folder, package or disc image, empty for none",
+              kLockedInGame);
+  REX_SETTING(std::filesystem::path, metadata_root, "",
+              "Achievement icons and other title metadata, empty searches near title.game_root",
+              kLockedInGame);
+  REX_SETTING(std::string, entry, "default.xex",
+              "Executable under game: that TitleRuntime::Load loads, empty loads none",
+              kLockedInGame);
+  REX_SETTING(std::string, imports, "",
+              "Files under game: the executable may import from, separated by |", kLockedInGame);
+
+  TitlePaths();
+};
+
+}  // namespace rex::kernel

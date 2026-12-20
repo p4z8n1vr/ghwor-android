@@ -1,0 +1,2188 @@
+/**
+ * @file        tests/unit/kernel/files_test.cpp
+ *
+ * @copyright   Copyright (c) 2026 Tom Clay <tomc@tctechstuff.com>
+ *              All rights reserved.
+ *
+ * @license     BSD 3-Clause License
+ *              See LICENSE file in the project root for full license text.
+ */
+
+#include "rex_test.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <rex/filesystem/mount.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/kernel/types/content.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/kernel/types/io.h>
+#include <rex/xam/content_manager.h>
+#include <rex/xam/user_profile.h>
+#include <rex/kernel/object/file_object.h>
+#include <rex/kernel/object/module_object.h>
+#include <rex/kernel/module.h>
+#include <rex/kernel/function_dispatcher.h>
+#include <rex/kernel/types/status.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/thread_registry.h>
+#include <rex/kernel/object/kernel_thread.h>
+
+#include "fixture_dir.h"
+#include "kernel_fixture.h"
+#include "kernel/title_state.h"
+#include "xam/xam_state.h"
+#include "elapsed.h"
+
+using rex::kernel::X_STATUS;
+
+using rex::test::Caller;
+using rex::test::KernelFixture;
+
+namespace {
+constexpr u32 kInvalidHandle = rex::kernel::X_STATUS_INVALID_HANDLE;
+constexpr u32 kReadWriteAccess = 0xC0100000;
+constexpr u16 kOrdinalIoCompletionType = 0x0036;
+constexpr u16 kOrdinalIoFileType = 0x003E;
+
+u32 ExportedType(Caller& c, u16 ordinal) {
+  auto& runtime = c.GetRuntime();
+  const auto kernel_module = runtime.GetModuleRegistry().FindKernelModule("xboxkrnl.exe");
+  if (!kernel_module) {
+    FAIL("the kernel module is not registered");
+    return 0;
+  }
+  auto module = runtime.GetObjectTable().Get<rex::kernel::ModuleObject>(*kernel_module);
+  REQUIRE(module);
+  return module->GetVariable(ordinal);
+}
+
+u32 HeaderType(Caller& c, u32 body) {
+  auto* memory = StateOf(c.GetRuntime()).GetAddressSpace();
+  return *memory->TranslateVirtual<const be_u32*>(body - 8);
+}
+
+bool ObjectAlive(Caller& c, u32 address) {
+  return static_cast<bool>(c.GetRuntime().GetObjectTable().GetByAddress(address));
+}
+
+void MountScratch(KernelFixture& fixture) {
+  namespace fs = rex::filesystem;
+  auto* file_system = StateOf(fixture.GetRuntime()).GetFileSystem();
+  REQUIRE(file_system);
+  REQUIRE(file_system->Mount({"\\Device\\Scratch",
+                              fs::ProviderType::kHostDirectory,
+                              fixture.GetRoot() / "scratch",
+                              fs::MountFlags::kWritable,
+                              {},
+                              {},
+                              {},
+                              {}}));
+  REQUIRE(file_system->Link("scratch:", "\\Device\\Scratch"));
+}
+
+void WriteScratch(const std::filesystem::path& root, const char* name, std::streamsize size) {
+  std::filesystem::create_directories(root / "scratch");
+  std::ofstream out(root / "scratch" / name, std::ios::binary);
+  const std::string bytes(static_cast<size_t>(size), 'x');
+  out.write(bytes.data(), size);
+}
+
+std::atomic<u32> g_apc_calls;
+std::atomic<u32> g_apc_context;
+std::atomic<u32> g_apc_status_block;
+
+u32 RecordingAPC(Caller& c) {
+  g_apc_calls = 0;
+  g_apc_context = 0xFFFFFFFF;
+  g_apc_status_block = 0;
+  return StateOf(c.GetRuntime())
+      .GetFunctionDispatcher()
+      ->AllocateThunk(
+          +[](PPCContext& ctx, u8*) {
+            ++g_apc_calls;
+            g_apc_context = ctx.r3.u32;
+            g_apc_status_block = ctx.r4.u32;
+            ctx.r3.u64 = 0;
+          },
+          0);
+}
+
+u32 NewEvent(Caller& c) {
+  const u32 event_ptr = c.Alloc(4);
+  REQUIRE(c.Kernel("NtCreateEvent", {event_ptr, 0, 0, 0}) == 0);
+  return c.Load32(event_ptr);
+}
+
+u32 DeliverAPCs(Caller& c) {
+  const u32 event = NewEvent(c);
+  const u32 result = c.Kernel("NtWaitForSingleObjectEx", {event, 1, 1, c.AllocQuad(-10000)});
+  c.Kernel("NtClose", {event});
+  return result;
+}
+}  // namespace
+
+REX_TEST_CASE("files: an allocation size only truncates below the end of file", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "a.bin", 16); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\a.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 info = c.Alloc(8);
+    c.Store64(info, 4096);
+    CHECK(c.Kernel("NtSetInformationFile",
+                   {handle, status_block, info, 8, rex::kernel::XFileAllocationInformation}) == 0);
+    c.Store64(info, 8);
+    CHECK(c.Kernel("NtSetInformationFile",
+                   {handle, status_block, info, 8, rex::kernel::XFileAllocationInformation}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+  CHECK(std::filesystem::file_size(fixture.GetRoot() / "scratch" / "a.bin") == 8);
+}
+
+REX_TEST_CASE("files: a flush reaches the file and fails on a bad handle", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "f.bin", 16); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\f.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    CHECK(c.Kernel("NtFlushBuffersFile", {handle, status_block}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+    CHECK(c.Kernel("NtFlushBuffersFile", {handle, status_block}) == kInvalidHandle);
+  });
+}
+
+REX_TEST_CASE("files: a rename onto a file needs replace existing", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    WriteScratch(root, "r1.bin", 16);
+    WriteScratch(root, "r2.bin", 4);
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\r1.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    constexpr std::string_view kTarget = "scratch:\\r2.bin";
+    const u32 info = c.Alloc(16);
+    c.Store32(info, 0);
+    c.Store32(info + 4, 0);
+    c.Store32(info + 8, static_cast<u32>(kTarget.size() << 16 | kTarget.size()));
+    c.Store32(info + 12, c.AllocString(kTarget));
+    CHECK(c.Kernel("NtSetInformationFile",
+                   {handle, status_block, info, 16, rex::kernel::XFileRenameInformation}) ==
+          rex::kernel::X_STATUS_OBJECT_NAME_COLLISION);
+    c.Store32(info, 1);
+    CHECK(c.Kernel("NtSetInformationFile",
+                   {handle, status_block, info, 16, rex::kernel::XFileRenameInformation}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+  CHECK_FALSE(std::filesystem::exists(fixture.GetRoot() / "scratch" / "r1.bin"));
+  CHECK(std::filesystem::file_size(fixture.GetRoot() / "scratch" / "r2.bin") == 16);
+}
+
+REX_TEST_CASE("files: create accepts ; and = and rename rejects them", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "n.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    for (const char* name : {"scratch:\\a;b.bin", "scratch:\\a=b.bin"}) {
+      CHECK(c.Kernel("NtCreateFile", {handle_ptr, kReadWriteAccess, c.AllocAttributes(name),
+                                      status_block, 0, 0, 3, 2, 0x20}) == 0);
+      CHECK(c.Kernel("NtClose", {c.Load32(handle_ptr)}) == 0);
+    }
+    CHECK(c.Kernel("NtCreateFile",
+                   {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\a+b.bin"),
+                    status_block, 0, 0, 3, 2, 0x20}) == rex::kernel::X_STATUS_OBJECT_NAME_INVALID);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\n.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 info = c.Alloc(16);
+    for (const std::string_view target :
+         {"scratch:\\a;b.bin", "scratch:\\a=b.bin", "scratch:\\a+b.bin"}) {
+      c.Store32(info, 1);
+      c.Store32(info + 4, 0);
+      c.Store32(info + 8, static_cast<u32>(target.size() << 16 | target.size()));
+      c.Store32(info + 12, c.AllocString(target));
+      CHECK(c.Kernel("NtSetInformationFile",
+                     {handle, status_block, info, 16, rex::kernel::XFileRenameInformation}) ==
+            rex::kernel::X_STATUS_OBJECT_NAME_INVALID);
+    }
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an allocation size above the end of file keeps the size", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "b.bin", 16); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\b.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 info = c.Alloc(8);
+    c.Store64(info, 4096);
+    CHECK(c.Kernel("NtSetInformationFile",
+                   {handle, status_block, info, 8, rex::kernel::XFileAllocationInformation}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+  CHECK(std::filesystem::file_size(fixture.GetRoot() / "scratch" / "b.bin") == 16);
+}
+
+REX_TEST_CASE("files: create, positioned read, end of file and closed handle", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::ofstream out(root / "data.bin", std::ios::binary);
+    const char bytes[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    out.write(bytes, sizeof(bytes));
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(
+        c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes("game:\\data.bin"),
+                                  status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 buffer = c.Alloc(16);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, status_block, buffer, 8, c.AllocQuad(0)}) == 0);
+    CHECK(c.Load32(status_block + 4) == 8);
+    CHECK(c.Load32(buffer) == 0x00010203);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, status_block, buffer, 8, c.AllocQuad(8)}) == 0);
+    CHECK(c.Load32(buffer) == 0x08090A0B);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, status_block, buffer, 8, c.AllocQuad(16)}) ==
+          rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, status_block, buffer, 8, c.AllocQuad(0)}) ==
+          kInvalidHandle);
+  });
+}
+
+REX_TEST_CASE("files: missing file", "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECK(c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes("game:\\missing.bin"),
+                                    status_block, 0, 0, 3, 1, 0x20}) ==
+          rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND);
+  });
+}
+
+REX_TEST_CASE("files: NtOpenFile takes the share access and then the open options",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::filesystem::create_directory(root / "folder");
+    std::ofstream out(root / "data.bin", std::ios::binary);
+    out.put(0);
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    constexpr u32 kShareRead = 1;
+    constexpr u32 kSynchronousIoNonAlert = 0x20;
+    constexpr u32 kNonDirectoryFile = 0x40;
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECK(c.Kernel("NtOpenFile", {handle_ptr, 0x80100000, c.AllocAttributes("game:\\folder"),
+                                  status_block, kShareRead, kNonDirectoryFile}) ==
+          rex::kernel::X_STATUS_FILE_IS_A_DIRECTORY);
+    CHECKED_ELSE(c.Kernel("NtOpenFile",
+                          {handle_ptr, 0x80100000, c.AllocAttributes("game:\\data.bin"),
+                           status_block, kShareRead, kSynchronousIoNonAlert | kNonDirectoryFile}) ==
+                 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    CHECK(c.Kernel("NtClose", {c.Load32(handle_ptr)}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a missing folder or device is path not found", "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    const u32 info = c.Alloc(56);
+    for (const char* path : {"game:\\gone\\missing.bin", "game:\\gone\\deeper\\missing.bin",
+                             "nodevice:\\missing.bin"}) {
+      INFO(path);
+      CHECK(c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes(path), status_block,
+                                      0, 0, 3, 1, 0x20}) ==
+            rex::kernel::X_STATUS_OBJECT_PATH_NOT_FOUND);
+      CHECK(c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes(path), status_block,
+                                      0, 0, 3, 2, 0x20}) ==
+            rex::kernel::X_STATUS_OBJECT_PATH_NOT_FOUND);
+      CHECK(c.Kernel("NtQueryFullAttributesFile", {c.AllocAttributes(path), info}) ==
+            rex::kernel::X_STATUS_OBJECT_PATH_NOT_FOUND);
+    }
+    CHECK(c.Kernel("NtQueryFullAttributesFile", {c.AllocAttributes("game:\\missing.bin"), info}) ==
+          rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND);
+  });
+}
+
+REX_TEST_CASE("files: symbolic link and directory calls report the console statuses",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "s.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 link = c.AllocAttributes("nolink:");
+    c.Store32(link + 8, 0x40);
+    CHECK(c.Kernel("NtOpenSymbolicLinkObject", {handle_ptr, link}) ==
+          rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND);
+
+    const u32 target = c.Alloc(12);
+    CHECK(c.Kernel("NtQuerySymbolicLinkObject", {0x1234, target}) == kInvalidHandle);
+
+    const u32 status_block = c.Alloc(8);
+    const u32 info = c.Alloc(0x100);
+    CHECK(c.Kernel("NtQueryDirectoryFile", {0x1234, 0, 0, 0, status_block, info, 0x100, 0, 0}) ==
+          kInvalidHandle);
+
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\s.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 file = c.Load32(handle_ptr);
+    CHECK(c.Kernel("NtQuerySymbolicLinkObject", {file, target}) ==
+          rex::kernel::X_STATUS_OBJECT_TYPE_MISMATCH);
+    CHECK(c.Kernel("NtClose", {file}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a directory query with no match is no such file only when it starts",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    WriteScratch(root, "q.bin", 4);
+    std::filesystem::create_directories(root / "scratch" / "empty");
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    const u32 info = c.Alloc(0x100);
+    const auto open_directory = [&](const char* path) {
+      CHECKED_ELSE(c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes(path),
+                                             status_block, 0, 0, 3, 1, 0x1}) == 0) {
+        FAIL_CHECK("the check above failed");
+        return u32{0};
+      }
+      return c.Load32(handle_ptr);
+    };
+    const auto query = [&](u32 directory, u32 restart) {
+      return c.Kernel("NtQueryDirectoryFile",
+                      {directory, 0, 0, 0, status_block, info, 0x100, 0, restart});
+    };
+
+    const u32 empty = open_directory("scratch:\\empty");
+    if (empty == 0) {
+      return;
+    }
+    CHECK(query(empty, 0) == rex::kernel::X_STATUS_NO_SUCH_FILE);
+    CHECK(query(empty, 0) == rex::kernel::X_STATUS_NO_MORE_FILES);
+    CHECK(c.Kernel("NtClose", {empty}) == 0);
+
+    const u32 full = open_directory("scratch:\\");
+    if (full == 0) {
+      return;
+    }
+    CHECK(query(full, 0) == 0);
+    u32 guard = 0;
+    while (query(full, 0) == 0 && ++guard < 16) {}
+    CHECK(query(full, 0) == rex::kernel::X_STATUS_NO_MORE_FILES);
+    CHECK(query(full, 1) == 0);
+    CHECK(c.Kernel("NtClose", {full}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: XexLoadImage reports the open status of a missing module",
+              "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 hmodule_ptr = c.Alloc(4);
+    CHECK(c.Kernel("XexLoadImage", {c.AllocString("game:\\absent.xex"), 8, 0, hmodule_ptr}) ==
+          rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND);
+    CHECK(c.Kernel("XexLoadImage", {c.AllocString("game:\\gone\\absent.xex"), 8, 0, hmodule_ptr}) ==
+          rex::kernel::X_STATUS_OBJECT_PATH_NOT_FOUND);
+    CHECK(c.Kernel("XexLoadImage", {c.AllocString("nodevice:\\absent.xex"), 8, 0, hmodule_ptr}) ==
+          rex::kernel::X_STATUS_OBJECT_PATH_NOT_FOUND);
+    CHECK(c.Load32(hmodule_ptr) == 0);
+  });
+}
+
+REX_TEST_CASE("io completion: set remove and timeout", "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 port_ptr = c.Alloc(4);
+    CHECKED_ELSE(c.Kernel("NtCreateIoCompletion", {port_ptr, 0x1F0003, 0, 1}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 port = c.Load32(port_ptr);
+    const u32 key = c.Alloc(4);
+    const u32 context = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECK(c.Kernel("NtRemoveIoCompletion", {port, key, context, status_block, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(c.Kernel("NtSetIoCompletion", {port, 11, 22, 0, 33}) == 0);
+    CHECK(c.Kernel("NtRemoveIoCompletion", {port, key, context, status_block, c.AllocQuad(0)}) ==
+          0);
+    CHECK(c.Load32(key) == 11);
+    CHECK(c.Load32(context) == 22);
+    CHECK(c.Load32(status_block + 4) == 33);
+    // A relative timeout is negative and waits its whole length on an empty port.
+    const auto start = std::chrono::steady_clock::now();
+    CHECK(c.Kernel("NtRemoveIoCompletion",
+                   {port, key, context, status_block, c.AllocQuad(-500000)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(rex::test::MillisSince(start) >= 40);
+    CHECK(c.Kernel("NtClose", {port}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a file object has a guest body that ObDereferenceObject destroys",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "o.bin", 16); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    const u32 object_ptr = c.Alloc(4);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\o.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 file_type = ExportedType(c, kOrdinalIoFileType);
+    REQUIRE(file_type != 0);
+    CHECKED_ELSE(c.Kernel("ObReferenceObjectByHandle", {handle, file_type, object_ptr}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 body = c.Load32(object_ptr);
+    CHECK(body != 0);
+    CHECK(HeaderType(c, body) == file_type);
+    auto* memory = StateOf(c.GetRuntime()).GetAddressSpace();
+    CHECK(static_cast<u16>(*memory->TranslateVirtual<const be_u16*>(body)) ==
+          rex::kernel::kFileObjectTypeId);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+    CHECK(ObjectAlive(c, body));
+    CHECK(c.Kernel("ObDereferenceObject", {body}) == 0);
+    CHECK_FALSE(ObjectAlive(c, body));
+  });
+}
+
+REX_TEST_CASE(
+    "io completion: an IO completion object has a guest body that ObDereferenceObject "
+    "destroys",
+    "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 port_ptr = c.Alloc(4);
+    const u32 object_ptr = c.Alloc(4);
+    CHECKED_ELSE(c.Kernel("NtCreateIoCompletion", {port_ptr, 0x1F0003, 0, 1}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 port = c.Load32(port_ptr);
+    const u32 port_type = ExportedType(c, kOrdinalIoCompletionType);
+    REQUIRE(port_type != 0);
+    CHECKED_ELSE(c.Kernel("ObReferenceObjectByHandle", {port, port_type, object_ptr}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 body = c.Load32(object_ptr);
+    CHECK(body != 0);
+    CHECK(HeaderType(c, body) == port_type);
+    CHECK(c.Kernel("NtClose", {port}) == 0);
+    CHECK(ObjectAlive(c, body));
+    CHECK(c.Kernel("ObDereferenceObject", {body}) == 0);
+    CHECK_FALSE(ObjectAlive(c, body));
+  });
+}
+
+REX_TEST_CASE("files: NtCreateIoCompletion initializes the queue header of its body",
+              "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    for (const u32 concurrent : {0u, 3u}) {
+      const u32 port_ptr = c.Alloc(4);
+      const u32 object_ptr = c.Alloc(4);
+      CHECKED_ELSE(c.Kernel("NtCreateIoCompletion", {port_ptr, 0x1F0003, 0, concurrent}) == 0) {
+        FAIL_CHECK("the check above failed");
+        return;
+      }
+      CHECKED_ELSE(c.Kernel("ObReferenceObjectByHandle", {c.Load32(port_ptr), 0, object_ptr}) ==
+                   0) {
+        FAIL_CHECK("the check above failed");
+        return;
+      }
+      const u32 body = c.Load32(object_ptr);
+      REQUIRE(body != 0);
+      CHECK(c.Load8(body) == 4);
+      CHECK(c.Load32(body + 4) == 0);
+      CHECK(c.Load32(body + 0x8) == body + 0x8);
+      CHECK(c.Load32(body + 0xC) == body + 0x8);
+      CHECK(c.Load32(body + 0x10) == body + 0x10);
+      CHECK(c.Load32(body + 0x14) == body + 0x10);
+      CHECK(c.Load32(body + 0x18) == 0);
+      CHECK(c.Load32(body + 0x1C) == (concurrent ? concurrent : 1));
+      CHECK(c.Load32(body + 0x20) == body + 0x20);
+      CHECK(c.Load32(body + 0x24) == body + 0x20);
+    }
+  });
+}
+
+REX_TEST_CASE("files: NtCreateFile initializes the file object body", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "b.bin", 16); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    for (const u32 options : {0x20u, 0x82Cu}) {
+      const u32 handle_ptr = c.Alloc(4);
+      const u32 object_ptr = c.Alloc(4);
+      CHECKED_ELSE(c.Kernel("NtCreateFile",
+                            {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\b.bin"),
+                             c.Alloc(8), 0, 0, 3, 1, options}) == 0) {
+        FAIL_CHECK("the check above failed");
+        return;
+      }
+      CHECKED_ELSE(c.Kernel("ObReferenceObjectByHandle", {c.Load32(handle_ptr), 0, object_ptr}) ==
+                   0) {
+        FAIL_CHECK("the check above failed");
+        return;
+      }
+      const u32 body = c.Load32(object_ptr);
+      REQUIRE(body != 0);
+      CHECK(c.Load8(body + 2) == (options == 0x20u ? 0x01 : 0x4D));
+      CHECK(c.Load32(body + 4) == 0);
+      CHECK(c.Load32(body + 0x1C) == 0);
+      CHECK(c.Load32(body + 0x24) == 0xFFFFFFFF);
+      CHECK(c.Load8(body + 0x28) == 1);
+      CHECK(c.Load32(body + 0x30) == body + 0x30);
+      CHECK(c.Load32(body + 0x34) == body + 0x30);
+      CHECK(c.Load8(body + 0x38) == 0);
+      CHECK(c.Load32(body + 0x3C) == 1);
+      CHECK(c.Load32(body + 0x40) == body + 0x40);
+      CHECK(c.Load32(body + 0x44) == body + 0x40);
+      CHECK(c.Load8(body + 0x58) == 2);
+    }
+  });
+}
+
+REX_TEST_CASE("files: a file opened relative to a directory points at its body",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "s.bin", 12); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 object_ptr = c.Alloc(4);
+    CHECKED_ELSE(c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes("scratch:\\"),
+                                           c.Alloc(8), 0, 0, 3, 1, 0x1}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 directory = c.Load32(handle_ptr);
+    CHECKED_ELSE(c.Kernel("ObReferenceObjectByHandle", {directory, 0, object_ptr}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 directory_body = c.Load32(object_ptr);
+    const u32 attributes = c.AllocAttributes("s.bin");
+    c.Store32(attributes, directory);
+    CHECKED_ELSE(c.Kernel("NtCreateFile", {handle_ptr, kReadWriteAccess, attributes, c.Alloc(8), 0,
+                                           0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    CHECKED_ELSE(c.Kernel("ObReferenceObjectByHandle", {c.Load32(handle_ptr), 0, object_ptr}) ==
+                 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    CHECK(c.Load32(c.Load32(object_ptr) + 0x1C) == directory_body);
+  });
+}
+
+REX_TEST_CASE("files: sequential reads advance the position", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::ofstream out(root / "seq.bin", std::ios::binary);
+    const char bytes[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    out.write(bytes, sizeof(bytes));
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(
+        c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes("game:\\seq.bin"),
+                                  status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 buffer = c.Alloc(4);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, status_block, buffer, 4, 0}) == 0);
+    CHECK(c.Load32(buffer) == 0x00010203);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, status_block, buffer, 4, 0}) == 0);
+    CHECK(c.Load32(buffer) == 0x04050607);
+    c.Kernel("NtClose", {handle});
+  });
+}
+
+REX_TEST_CASE("files: full attributes report the size", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::ofstream out(root / "size.bin", std::ios::binary);
+    const char bytes[16] = {};
+    out.write(bytes, sizeof(bytes));
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 info = c.Alloc(0x38);
+    CHECK(c.Kernel("NtQueryFullAttributesFile", {c.AllocAttributes("game:\\size.bin"), info}) == 0);
+    CHECK(c.Load32(info + 0x2C) == 16);
+  });
+}
+
+REX_TEST_CASE("files: a creation disposition above overwrite if is an invalid parameter",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "d.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    for (const u32 disposition : {6u, 0x101u}) {
+      CHECK(c.Kernel("NtCreateFile",
+                     {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\d.bin"),
+                      status_block, 0, 0, 3, disposition, 0x20}) ==
+            rex::kernel::X_STATUS_INVALID_PARAMETER);
+    }
+  });
+}
+
+REX_TEST_CASE("files: XamContentCreate fails when the content header cannot be written",
+              "[kernel][files][content]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&fixture](Caller& c) {
+    constexpr u32 kTitleId = 0x52455831;
+    const u64 xuid = rex::xam::CurrentXAM().GetUserProfile().GetXUID();
+    const auto header_path = fixture.GetRoot() / std::format("{:016X}", xuid) /
+                             std::format("{:08X}", kTitleId) / "Headers" /
+                             std::format("{:08X}", 1u) / "rexsave.header";
+    std::filesystem::create_directories(header_path);
+
+    using rex::kernel::XCONTENT_AGGREGATE_DATA;
+    const u32 data = c.Alloc(sizeof(XCONTENT_AGGREGATE_DATA));
+    auto* host =
+        StateOf(c.GetRuntime()).GetAddressSpace()->TranslateVirtual<XCONTENT_AGGREGATE_DATA*>(data);
+    std::memset(static_cast<void*>(host), 0, sizeof(XCONTENT_AGGREGATE_DATA));
+    host->device_id = 1;
+    host->content_type = rex::kernel::XContentType::kSavedGame;
+    std::memcpy(host->file_name_raw, "rexsave", 7);
+    host->xuid = xuid;
+    host->title_id = kTitleId;
+    const u32 root = c.AllocString("save");
+
+    const auto package_path = fixture.GetRoot() / std::format("{:016X}", xuid) /
+                              std::format("{:08X}", kTitleId) / std::format("{:08X}", 1u) /
+                              "rexsave";
+    REQUIRE_FALSE(std::filesystem::exists(package_path));
+
+    CHECK(c.XAM("XamContentCreateInternal", {root, data, 1, 0, 0, 0, 0, 0}) != 0);
+    CHECK_FALSE(c.GetRuntime().GetContentManager().IsContentOpen(*host));
+    CHECK_FALSE(std::filesystem::exists(package_path));
+  });
+}
+
+REX_TEST_CASE("files: content is found under folders whose names differ in case",
+              "[kernel][files][content][case]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([&fixture](Caller& c) {
+    constexpr u32 kTitleId = 0xABCDEF01;
+    constexpr u64 kXUID = 0xABCDEF0123456789;
+    const auto title_dir = fixture.GetRoot() / "abcdef0123456789" / "abcdef01";
+    std::filesystem::create_directories(title_dir / "00000001" / "ReXSave");
+    std::filesystem::create_directories(title_dir / "headers" / "00000001");
+
+    rex::kernel::XCONTENT_AGGREGATE_DATA data{};
+    data.device_id = 1;
+    data.content_type = rex::kernel::XContentType::kSavedGame;
+    std::memcpy(data.file_name_raw, "rexsave", 7);
+    data.xuid = kXUID;
+    data.title_id = kTitleId;
+    CHECK(c.GetRuntime().GetContentManager().HasContent(kXUID, data));
+  });
+}
+
+REX_TEST_CASE("files: deleting a symbolic link names it as creating it does",
+              "[kernel][files][case]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const auto ansi = [&c](std::string_view text) {
+      const u32 address = c.Alloc(8);
+      c.Store32(address, (static_cast<u32>(text.size()) << 16) | static_cast<u32>(text.size() + 1));
+      c.Store32(address + 4, c.AllocString(text));
+      return address;
+    };
+    const u32 target = ansi("\\Device\\Harddisk0\\Partition1");
+    CHECK(c.Kernel("ObCreateSymbolicLink", {ansi("\\??\\Linked:"), target}) == 0);
+    CHECK(c.Kernel("ObDeleteSymbolicLink", {ansi("\\??\\LINKED:")}) == 0);
+    CHECK(c.Kernel("ObDeleteSymbolicLink", {ansi("\\??\\Linked:")}) != 0);
+  });
+}
+
+REX_TEST_CASE("files: closing content with no link leaves other files open",
+              "[kernel][files][content]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "k.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\k.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    c.GetRuntime().GetContentManager().CloseOpenedFilesFromContent("nolink");
+    CHECK(c.GetRuntime().GetObjectTable().Get(handle));
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: closing content leaves a sibling root that shares its prefix open",
+              "[kernel][files][content]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::filesystem::create_directories(root / "conta");
+    std::filesystem::create_directories(root / "contab");
+    std::ofstream(root / "contab" / "k.bin", std::ios::binary) << "xxxx";
+  });
+  namespace fs = rex::filesystem;
+  auto* file_system = StateOf(fixture.GetRuntime()).GetFileSystem();
+  REQUIRE(file_system);
+  REQUIRE(file_system->Mount({"\\Device\\ContA",
+                              fs::ProviderType::kHostDirectory,
+                              fixture.GetRoot() / "conta",
+                              fs::MountFlags::kWritable,
+                              {},
+                              {},
+                              {},
+                              {}}));
+  REQUIRE(file_system->Mount({"\\Device\\ContAB",
+                              fs::ProviderType::kHostDirectory,
+                              fixture.GetRoot() / "contab",
+                              fs::MountFlags::kWritable,
+                              {},
+                              {},
+                              {},
+                              {}}));
+  REQUIRE(file_system->Link("conta:", "\\Device\\ContA"));
+  REQUIRE(file_system->Link("contab:", "\\Device\\ContAB"));
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(
+        c.Kernel("NtCreateFile", {handle_ptr, kReadWriteAccess, c.AllocAttributes("contab:\\k.bin"),
+                                  status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    c.GetRuntime().GetContentManager().CloseOpenedFilesFromContent("conta");
+    CHECK(c.GetRuntime().GetObjectTable().Get(handle));
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE(
+    "files: closing content closes a file when the link target is cased differently than the mount",
+    "[kernel][files][content][case]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::filesystem::create_directories(root / "conta");
+    std::ofstream(root / "conta" / "k.bin", std::ios::binary) << "xxxx";
+  });
+  namespace fs = rex::filesystem;
+  auto* file_system = StateOf(fixture.GetRuntime()).GetFileSystem();
+  REQUIRE(file_system);
+  REQUIRE(file_system->Mount({"\\Device\\ContA",
+                              fs::ProviderType::kHostDirectory,
+                              fixture.GetRoot() / "conta",
+                              fs::MountFlags::kWritable,
+                              {},
+                              {},
+                              {},
+                              {}}));
+  REQUIRE(file_system->Link("conta:", "\\DEVICE\\CONTA"));
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(
+        c.Kernel("NtCreateFile", {handle_ptr, kReadWriteAccess, c.AllocAttributes("conta:\\k.bin"),
+                                  status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    c.GetRuntime().GetContentManager().CloseOpenedFilesFromContent("conta");
+    CHECK_FALSE(c.GetRuntime().GetObjectTable().Get(handle));
+  });
+}
+
+REX_TEST_CASE("files: an open with a root handle that does not resolve is an invalid handle",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "h.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    const u32 attributes = c.AllocAttributes("h.bin");
+    c.Store32(attributes, 0x1234);
+    CHECK(c.Kernel("NtCreateFile", {handle_ptr, kReadWriteAccess, attributes, status_block, 0, 0, 3,
+                                    1, 0x20}) == kInvalidHandle);
+    const u32 info = c.Alloc(56);
+    CHECK(c.Kernel("NtQueryFullAttributesFile", {attributes, info}) == kInvalidHandle);
+  });
+}
+
+REX_TEST_CASE("files: full attributes resolve a name under a root directory", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "s.bin", 12); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes("scratch:\\"),
+                                           status_block, 0, 0, 3, 1, 0x1}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 directory = c.Load32(handle_ptr);
+    const u32 attributes = c.AllocAttributes("s.bin");
+    c.Store32(attributes, directory);
+    const u32 info = c.Alloc(56);
+    CHECK(c.Kernel("NtQueryFullAttributesFile", {attributes, info}) == 0);
+    CHECK(c.Load32(info + 44) == 12);
+    CHECK(c.Kernel("NtClose", {directory}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a symbolic link open ignores its root directory", "[kernel][files]") {
+  KernelFixture fixture;
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 attributes = c.AllocAttributes("scratch:");
+    c.Store32(attributes, 0x1234);
+    c.Store32(attributes + 8, 0x40);
+    CHECK(c.Kernel("NtOpenSymbolicLinkObject", {handle_ptr, attributes}) == 0);
+    CHECK(c.Kernel("NtClose", {c.Load32(handle_ptr)}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a symbolic link open takes any attributes", "[kernel][files]") {
+  KernelFixture fixture;
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    for (const u32 flags : {0u, 0x240u}) {
+      const u32 attributes = c.AllocAttributes("scratch:");
+      c.Store32(attributes + 8, flags);
+      CHECK(c.Kernel("NtOpenSymbolicLinkObject", {handle_ptr, attributes}) == 0);
+      CHECK(c.Kernel("NtClose", {c.Load32(handle_ptr)}) == 0);
+    }
+  });
+}
+
+REX_TEST_CASE("files: a file path with the device prefix resolves like the bare path",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "s.bin", 12); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("\\??\\scratch:\\s.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    CHECK(c.Kernel("NtClose", {c.Load32(handle_ptr)}) == 0);
+    const u32 info = c.Alloc(56);
+    CHECK(c.Kernel("NtQueryFullAttributesFile",
+                   {c.AllocAttributes("\\??\\scratch:\\s.bin"), info}) == 0);
+    CHECK(c.Load32(info + 44) == 12);
+    const u32 link = c.AllocAttributes("\\??\\scratch:");
+    c.Store32(link + 8, 0x40);
+    CHECK(c.Kernel("NtOpenSymbolicLinkObject", {handle_ptr, link}) == 0);
+    CHECK(c.Kernel("NtClose", {c.Load32(handle_ptr)}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an invalid information class is refused and the mode class checks its length",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "m.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\m.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 info = c.Alloc(8);
+    CHECK(c.Kernel("NtQueryInformationFile", {handle, status_block, info, 8, 0x7F}) ==
+          rex::kernel::X_STATUS_INVALID_INFO_CLASS);
+    c.Store32(info, 0);
+    CHECK(c.Kernel("NtSetInformationFile",
+                   {handle, status_block, info, 3, rex::kernel::XFileModeInformation}) ==
+          rex::kernel::X_STATUS_INFO_LENGTH_MISMATCH);
+    CHECK(c.Kernel("NtSetInformationFile",
+                   {handle, status_block, info, 4, rex::kernel::XFileModeInformation}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a seek moves from each origin and sets the length there", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "p.bin", 10); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using rex::kernel::SeekOrigin;
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\p.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    {
+      auto file = c.GetRuntime().GetObjectTable().Get<rex::kernel::FileObject>(handle);
+      REQUIRE(file);
+      CHECK(file->Seek(4, SeekOrigin::kBegin) == 4);
+      CHECK(file->Seek(3, SeekOrigin::kCurrent) == 7);
+      CHECK(file->Seek(-2, SeekOrigin::kCurrent) == 5);
+      CHECK(file->Seek(-1, SeekOrigin::kEnd) == 9);
+      CHECK(file->GetPosition() == 9);
+      CHECK(file->SetLengthToPosition() == rex::kernel::X_STATUS_SUCCESS);
+    }
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+  CHECK(std::filesystem::file_size(fixture.GetRoot() / "scratch" / "p.bin") == 9);
+}
+
+REX_TEST_CASE("files: a read queues its APC without a context", "[kernel][files][apc]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "r.bin", 8); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 routine = RecordingAPC(c);
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\r.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 buffer = c.Alloc(4);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, routine, 0, status_block, buffer, 4, 0}) == 0);
+    CHECK(DeliverAPCs(c) == rex::kernel::X_STATUS_USER_APC);
+    CHECK(g_apc_calls == 1);
+    CHECK(g_apc_context == 0);
+    CHECK(g_apc_status_block == status_block);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a failed write queues no APC", "[kernel][files][apc]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "w.bin", 8); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 routine = RecordingAPC(c);
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(
+        c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes("scratch:\\w.bin"),
+                                  status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 buffer = c.Alloc(4);
+    CHECK(c.Kernel("NtWriteFile", {handle, 0, routine, 0x1234, status_block, buffer, 4, 0}) != 0);
+    CHECK(DeliverAPCs(c) == rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(g_apc_calls == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a directory query signals its event and queues its APC",
+              "[kernel][files][apc]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "d.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 routine = RecordingAPC(c);
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes("scratch:\\"),
+                                           status_block, 0, 0, 3, 1, 0x1}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 directory = c.Load32(handle_ptr);
+    const u32 event = NewEvent(c);
+    const u32 info = c.Alloc(0x100);
+    CHECK(c.Kernel("NtQueryDirectoryFile",
+                   {directory, event, routine, 0, status_block, info, 0x100, 0, 0}) == 0);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(DeliverAPCs(c) == rex::kernel::X_STATUS_USER_APC);
+    CHECK(g_apc_calls == 1);
+    CHECK(g_apc_status_block == status_block);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {directory}) == 0);
+  });
+}
+
+REX_TEST_CASE(
+    "files: a device control writes its status block, signals its event and queues its "
+    "APC",
+    "[kernel][files][apc]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::ofstream out(root / "data.bin", std::ios::binary);
+    out.write("0123456789ABCDEF", 16);
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 routine = RecordingAPC(c);
+    const u32 status_block = c.Alloc(8);
+    c.Store32(status_block, 0xFFFFFFFF);
+    c.Store32(status_block + 4, 0xFFFFFFFF);
+    const u32 event = NewEvent(c);
+    const u32 geometry = c.Alloc(8);
+    CHECK(c.Kernel("NtDeviceIoControlFile", {0, event, routine, 0, status_block, 0x70000, 0, 0,
+                                             geometry, 8}) == kInvalidHandle);
+    const u32 handle_ptr = c.Alloc(4);
+    CHECKED_ELSE(
+        c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes("game:\\data.bin"),
+                                  status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 device = c.Load32(handle_ptr);
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+                   {device, event, routine, 0, status_block, 0x70000, 0, 0, geometry, 8}) == 0);
+    CHECK(c.Load32(status_block) == 0);
+    CHECK(c.Load32(status_block + 4) == 8);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(DeliverAPCs(c) == rex::kernel::X_STATUS_USER_APC);
+    CHECK(g_apc_calls == 1);
+    CHECK(g_apc_status_block == status_block);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {device}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: the disk ioctls of a cache partition handle hold its size",
+              "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, 0xC0000000, c.AllocAttributes("\\Device\\Harddisk0\\Cache0"),
+                           status_block, 0, 0, 0, 1, 0x28}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 partition = c.Load32(handle_ptr);
+    const u32 geometry = c.Alloc(8);
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+                   {partition, 0, 0, 0, status_block, 0x70000, 0, 0, geometry, 8}) == 0);
+    CHECK(c.Load32(geometry) == 0x400000);
+    CHECK(c.Load32(geometry + 4) == 0x200);
+    const u32 info = c.Alloc(16);
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+                   {partition, 0, 0, 0, status_block, 0x74004, 0, 0, info, 16}) == 0);
+    CHECK(c.Load32(info + 8) == 0);
+    CHECK(c.Load32(info + 12) == 0x80000000);
+    CHECK(c.Load32(status_block + 4) == 16);
+    CHECK(c.Kernel("NtClose", {partition}) == 0);
+  });
+}
+
+namespace {
+
+constexpr u32 kSTFSParametersSize = 0x58;
+constexpr u32 kSTFSDescriptorSize = 0x24;
+constexpr u32 kReadAccess = 0x80100000;
+constexpr u32 kShareAll = 3;
+constexpr u32 kCreateNew = 2;
+constexpr u32 kDirectoryFile = 0x1;
+constexpr u32 kSynchronousIO = 0x20;
+
+u8* Host(Caller& c, u32 address) {
+  return StateOf(c.GetRuntime()).GetAddressSpace()->TranslateVirtual<u8*>(address);
+}
+
+u32 AllocAnsi(Caller& c, std::string_view text) {
+  const u32 address = c.Alloc(8);
+  c.Store32(address, (static_cast<u32>(text.size()) << 16) | static_cast<u32>(text.size() + 1));
+  c.Store32(address + 4, c.AllocString(text));
+  return address;
+}
+
+u32 CreateFileHandle(Caller& c, std::string_view path, u32 access, u32 share, u32 disposition,
+                     u32 options) {
+  const u32 handle_ptr = c.Alloc(4);
+  const u32 status_block = c.Alloc(8);
+  const u32 status = c.Kernel("NtCreateFile", {handle_ptr, access, c.AllocAttributes(path),
+                                               status_block, 0, 0, share, disposition, options});
+  CHECK(status == 0);
+  return status == 0 ? c.Load32(handle_ptr) : 0;
+}
+
+u32 OpenFileHandle(Caller& c, std::string_view path, u32 access, u32 share, u32 options) {
+  const u32 handle_ptr = c.Alloc(4);
+  const u32 status_block = c.Alloc(8);
+  const u32 status = c.Kernel(
+      "NtOpenFile", {handle_ptr, access, c.AllocAttributes(path), status_block, share, options});
+  CHECK(status == 0);
+  return status == 0 ? c.Load32(handle_ptr) : 0;
+}
+
+u32 WriteAt(Caller& c, u32 handle, u32 buffer, u32 length, u64 offset) {
+  const u32 status_block = c.Alloc(8);
+  const u32 status = c.Kernel("NtWriteFile", {handle, 0, 0, 0, status_block, buffer, length,
+                                              c.AllocQuad(static_cast<i64>(offset))});
+  if (status == 0) {
+    CHECK(c.Load32(status_block + 4) == length);
+  }
+  return status;
+}
+
+u32 ReadAt(Caller& c, u32 handle, u32 buffer, u32 length, u64 offset) {
+  const u32 status_block = c.Alloc(8);
+  const u32 status = c.Kernel("NtReadFile", {handle, 0, 0, 0, status_block, buffer, length,
+                                             c.AllocQuad(static_cast<i64>(offset))});
+  if (status == 0) {
+    CHECK(c.Load32(status_block + 4) == length);
+  }
+  return status;
+}
+
+u32 FillBytes(Caller& c, u32 length, u8 first) {
+  const u32 address = c.Alloc(length);
+  for (u32 i = 0; i < length; ++i) {
+    Host(c, address)[i] = static_cast<u8>(first + i);
+  }
+  return address;
+}
+
+u32 ReadAsync(Caller& c, std::string_view path, u32 length) {
+  const u32 handle = OpenFileHandle(c, path, kReadAccess, kShareAll, 0);
+  const u32 status_block = c.Alloc(8);
+  const u32 status = c.Kernel(
+      "NtReadFile", {handle, 0, 0, 0, status_block, c.Alloc(length), length, c.AllocQuad(0)});
+  CHECK(c.Load32(status_block) == 0);
+  CHECK(c.Load32(status_block + 4) == length);
+  CHECK(c.Kernel("NtClose", {handle}) == 0);
+  return status;
+}
+
+u32 OpenCachePartition(Caller& c) {
+  return CreateFileHandle(c, "\\Device\\Harddisk0\\Cache0", 0xC0000000, 0, 1, 0x28);
+}
+
+/** Builds a zeroed parameter block for StfsCreateDevice over a raw partition handle. */
+u32 AllocSTFSParameters(Caller& c, std::string_view name, u32 partition) {
+  const u32 block = c.Alloc(kSTFSParametersSize);
+  const u32 ansi = AllocAnsi(c, name);
+  c.Store32(block, c.Load32(ansi));
+  c.Store32(block + 4, c.Load32(ansi + 4));
+  c.Store64(block + 0x08, 0x1000);
+  c.Store64(block + 0x10, 0x80000000);
+  c.Store32(block + 0x18, partition);
+  return block;
+}
+
+void CopyDescriptor(Caller& c, u32 block, u32 descriptor) {
+  std::memcpy(Host(c, block + 0x1C), Host(c, descriptor), kSTFSDescriptorSize);
+}
+
+void WriteCacheFile(Caller& c, std::string_view path, u32 bytes) {
+  const u32 handle = CreateFileHandle(c, path, kReadWriteAccess, 0, 2, 0x20);
+  CHECK(WriteAt(c, handle, bytes, 16, 0) == 0);
+  CHECK(c.Kernel("NtClose", {handle}) == 0);
+}
+
+void CheckCacheFile(Caller& c, std::string_view path, u32 bytes) {
+  const u32 handle = CreateFileHandle(c, path, kReadWriteAccess, 0, 1, 0x20);
+  const u32 read = c.Alloc(16);
+  CHECK(ReadAt(c, handle, read, 16, 0) == 0);
+  CHECK(ReadBytes(c, read, 16) == ReadBytes(c, bytes, 16));
+  CHECK(c.Kernel("NtClose", {handle}) == 0);
+}
+
+bool CacheFileExists(Caller& c, std::string_view path) {
+  const u32 handle_ptr = c.Alloc(4);
+  const u32 status_block = c.Alloc(8);
+  const u32 status = c.Kernel("NtCreateFile", {handle_ptr, 0x80100000, c.AllocAttributes(path),
+                                               status_block, 0, 0, 3, 1, 0x20});
+  if (status == 0) {
+    CHECK(c.Kernel("NtClose", {c.Load32(handle_ptr)}) == 0);
+  }
+  return status == 0;
+}
+
+}  // namespace
+
+REX_TEST_CASE("files: a title formats a cache partition and links a name to it",
+              "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 partition0 =
+        CreateFileHandle(c, "\\Device\\Harddisk0\\partition0", kReadWriteAccess, 0, 1, 0x20);
+    const u32 zeros = c.Alloc(0x400);
+    std::memset(Host(c, zeros), 0xFF, 0x400);
+    CHECK(ReadAt(c, partition0, zeros, 0x400, 0x800) == 0);
+    CHECK(ReadBytes(c, zeros, 0x400) == std::vector<u8>(0x400, 0));
+    const u32 table = FillBytes(c, 0x400, 0x11);
+    CHECK(WriteAt(c, partition0, table, 0x400, 0x800) == 0);
+    const u32 read = c.Alloc(0x400);
+    CHECK(ReadAt(c, partition0, read, 0x400, 0x800) == 0);
+    CHECK(ReadBytes(c, read, 0x400) == ReadBytes(c, table, 0x400));
+    CHECK(c.Kernel("NtClose", {partition0}) == 0);
+
+    const u32 raw = OpenFileHandle(c, "\\Device\\Harddisk0\\Cache0", 0x100003, 0, 0x18);
+    const u32 header = c.Alloc(12);
+    std::memcpy(Host(c, header), "XTAF", 4);
+    c.Store32(header + 4, 0x12345678);
+    c.Store32(header + 8, 0x80);
+    CHECK(WriteAt(c, raw, header, 12, 0) == 0);
+
+    const u32 root = OpenFileHandle(c, "\\Device\\Harddisk0\\Cache0\\", 0x100001, 3, 0x800021);
+    const u32 status_block = c.Alloc(8);
+    const u32 info = c.Alloc(0x18);
+    CHECK(c.Kernel("NtQueryVolumeInformationFile", {root, status_block, info, 0x18, 3}) == 0);
+    CHECK(c.Load32(info + 0x10) == 0x80);
+    CHECK(c.Load32(info + 0x14) == 0x200);
+
+    CHECK(c.Kernel("ObCreateSymbolicLink", {AllocAnsi(c, "\\??\\cache:"),
+                                            AllocAnsi(c, "\\Device\\Harddisk0\\Cache0")}) == 0);
+    const u32 bytes = FillBytes(c, 16, 0x40);
+    WriteCacheFile(c, "cache:\\a.bin", bytes);
+    CheckCacheFile(c, "cache:\\a.bin", bytes);
+    CHECK(ReadAsync(c, "cache:\\a.bin", 16) == 0);
+    CHECK(c.Kernel("NtClose", {root}) == 0);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a title mounts an STFS device over a cache partition", "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    const u32 status_block = c.Alloc(8);
+    const u32 info = c.Alloc(0x18);
+    CHECK(c.Kernel("NtQueryVolumeInformationFile", {raw, status_block, info, 0x18, 3}) == 0);
+    CHECK(u64{c.Load32(info + 4)} * c.Load32(info + 0x10) * c.Load32(info + 0x14) == 0x80000000);
+
+    const u32 block = AllocSTFSParameters(c, "\\Device\\cache0", raw);
+    CHECK(c.Kernel("StfsCreateDevice", {block, kSTFSParametersSize, 0}) == 0);
+    const u32 device = c.Load32(block + 0x48);
+    CHECK(device != 0);
+
+    CHECK(c.Kernel("ObCreateSymbolicLink",
+                   {AllocAnsi(c, "\\??\\cache:"), AllocAnsi(c, "\\Device\\cache0")}) == 0);
+    const u32 bytes = FillBytes(c, 16, 0x60);
+    WriteCacheFile(c, "cache:\\b.bin", bytes);
+    CheckCacheFile(c, "cache:\\b.bin", bytes);
+
+    const u32 descriptor = c.Alloc(kSTFSDescriptorSize);
+    CHECK(c.Kernel("StfsControlDevice", {device, 0, 0}) == 0);
+    CHECK(c.Kernel("StfsControlDevice", {device, 2, 0}) == 0);
+    CHECK(c.Kernel("StfsControlDevice", {device, 3, descriptor}) == 0);
+    CHECK(c.Kernel("StfsControlDevice", {device, 4, 0}) == 0);
+    CHECK(c.Kernel("StfsControlDevice", {device, 1, 0}) == 0);
+    CHECK(Host(c, descriptor)[0] == kSTFSDescriptorSize);
+    CHECK(((u64{c.Load32(descriptor + 8)} << 32) | c.Load32(descriptor + 12)) > 0);
+    CHECK(c.Kernel("NtFlushBuffersFile", {raw, status_block}) == 0);
+
+    CHECK(c.Kernel("StfsControlDevice", {device, 5, 0}) == 0);
+    CHECK(c.Kernel("StfsControlDevice", {device, 6, 0}) ==
+          rex::kernel::X_STATUS_INVALID_DEVICE_REQUEST);
+
+    CHECK(c.Kernel("ObDeleteSymbolicLink", {AllocAnsi(c, "\\??\\cache:")}) == 0);
+    CHECK(c.Kernel("ObDereferenceObject", {device}) == 0);
+    CHECK(c.Kernel("StfsControlDevice", {device, 2, 0}) == rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: StfsCreateDevice keeps the files for its own descriptor and refuses another",
+              "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    const u32 block = AllocSTFSParameters(c, "\\Device\\cache0", raw);
+    REQUIRE(c.Kernel("StfsCreateDevice", {block, kSTFSParametersSize, 0}) == 0);
+    const u32 device = c.Load32(block + 0x48);
+    CHECK(c.Kernel("ObCreateSymbolicLink",
+                   {AllocAnsi(c, "\\??\\cache:"), AllocAnsi(c, "\\Device\\cache0")}) == 0);
+    WriteCacheFile(c, "cache:\\c.bin", FillBytes(c, 16, 0x20));
+    const u32 descriptor = c.Alloc(kSTFSDescriptorSize);
+    CHECK(c.Kernel("StfsControlDevice", {device, 3, descriptor}) == 0);
+
+    const u32 same = AllocSTFSParameters(c, "\\Device\\cache0", raw);
+    CopyDescriptor(c, same, descriptor);
+    CHECK(c.Kernel("StfsCreateDevice", {same, kSTFSParametersSize, 0}) == 0);
+    CHECK(CacheFileExists(c, "cache:\\c.bin"));
+
+    const u32 other = AllocSTFSParameters(c, "\\Device\\cache0", raw);
+    CopyDescriptor(c, other, descriptor);
+    const u64 serial = (u64{c.Load32(other + 0x1C + 8)} << 32) | c.Load32(other + 0x1C + 12);
+    c.Store64(other + 0x1C + 8, serial + 1);
+    CHECK(c.Kernel("StfsCreateDevice", {other, kSTFSParametersSize, 0}) ==
+          rex::kernel::X_STATUS_UNSUCCESSFUL);
+    CHECK(CacheFileExists(c, "cache:\\c.bin"));
+
+    const u32 fresh = AllocSTFSParameters(c, "\\Device\\cache0", raw);
+    CHECK(c.Kernel("StfsCreateDevice", {fresh, kSTFSParametersSize, 0}) == 0);
+    CHECK_FALSE(CacheFileExists(c, "cache:\\c.bin"));
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: StfsCreateDevice refuses a length, a handle and a volume it does not serve",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::ofstream out(root / "data.bin", std::ios::binary);
+    out.write("0123456789ABCDEF", 16);
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    const u32 block = AllocSTFSParameters(c, "\\Device\\cache0", raw);
+    CHECK(c.Kernel("StfsCreateDevice", {block, 0x54, 0}) ==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    const u32 no_handle = AllocSTFSParameters(c, "\\Device\\cache0", 0);
+    CHECK(c.Kernel("StfsCreateDevice", {no_handle, kSTFSParametersSize, 0}) == kInvalidHandle);
+    const u32 game_file = CreateFileHandle(c, "game:\\data.bin", 0x80100000, 0, 1, 0x20);
+    const u32 game_block = AllocSTFSParameters(c, "\\Device\\cache0", game_file);
+    CHECK(c.Kernel("StfsCreateDevice", {game_block, kSTFSParametersSize, 0}) ==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(CacheFileExists(c, "game:\\data.bin"));
+    CHECK(c.Kernel("NtClose", {game_file}) == 0);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: StfsControlDevice refuses an address that is no device", "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CHECK(c.Kernel("StfsControlDevice", {0x82000100, 2, 0}) ==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+  });
+}
+
+REX_TEST_CASE(
+    "files: a guest thread's read of a cache file waits while the title holds the volume lock",
+    "[kernel][files]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    const u32 block = AllocSTFSParameters(c, "\\Device\\cache0", raw);
+    REQUIRE(c.Kernel("StfsCreateDevice", {block, kSTFSParametersSize, 0}) == 0);
+    const u32 device = c.Load32(block + 0x48);
+    CHECK(c.Kernel("ObCreateSymbolicLink",
+                   {AllocAnsi(c, "\\??\\cache:"), AllocAnsi(c, "\\Device\\cache0")}) == 0);
+    WriteCacheFile(c, "cache:\\d.bin", FillBytes(c, 16, 0x30));
+    rex::filesystem::IFileSystem& file_system = *StateOf(c.GetRuntime()).GetFileSystem();
+    auto opened = file_system.Open("cache:\\d.bin", {});
+    REQUIRE(opened);
+
+    CHECK(c.Kernel("StfsControlDevice", {device, 0, 0}) == 0);
+    std::atomic<bool> read{false};
+    size_t count = 0;
+    std::jthread reader([&] {
+      std::array<u8, 16> bytes{};
+      auto result = opened->file->Read(bytes, 0);
+      count = result ? *result : 0;
+      read = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_FALSE(read);
+    CHECK(c.Kernel("StfsControlDevice", {device, 1, 0}) == 0);
+    reader.join();
+    CHECK(read);
+    CHECK(count == 16);
+    opened->file.reset();
+    CHECK(c.Kernel("ObDereferenceObject", {device}) == 0);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+namespace {
+constexpr u32 kPrefill = 0xA5A5A5A5;
+
+u32 OpenScratch(Caller& c, const char* path, u32 create_options) {
+  const u32 handle_ptr = c.Alloc(4);
+  const u32 status_block = c.Alloc(8);
+  CHECKED_ELSE(c.Kernel("NtCreateFile", {handle_ptr, kReadWriteAccess, c.AllocAttributes(path),
+                                         status_block, 0, 0, 3, 1, create_options}) == 0) {
+    FAIL_CHECK("the check above failed");
+    return 0;
+  }
+  return c.Load32(handle_ptr);
+}
+
+u32 PrefilledBlock(Caller& c) {
+  const u32 block = c.Alloc(8);
+  c.Store32(block, kPrefill);
+  c.Store32(block + 4, kPrefill);
+  return block;
+}
+}  // namespace
+
+REX_TEST_CASE("files: an async read returns its status and completes", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "a.bin", 8); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\a.bin", 0);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(8);
+    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 8, c.AllocQuad(0)}) == 0);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 8);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an async read at end of file leaves its block and event alone",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "e.bin", 8); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\e.bin", 0);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(8);
+    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 8, c.AllocQuad(8)}) ==
+          rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Load32(block) == kPrefill);
+    CHECK(c.Load32(block + 4) == kPrefill);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an async write returns its status", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "s.bin", 8); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\s.bin", 0);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(4);
+    CHECK(c.Kernel("NtWriteFile", {handle, 0, 0, 0, block, buffer, 4, c.AllocQuad(0)}) == 0);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 4);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a synchronous read error leaves its block alone", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "y.bin", 8); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\y.bin", 0x20);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(8);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, block, buffer, 8, c.AllocQuad(8)}) ==
+          rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Load32(block) == kPrefill);
+    CHECK(c.Load32(block + 4) == kPrefill);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an unbuffered async read returns pending and completes", "[kernel][files]") {
+  KernelFixture fixture(
+      [](const std::filesystem::path& root) { WriteScratch(root, "ur.bin", 1024); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\ur.bin", 0x8);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 512, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 512);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an unbuffered async write that grows a file returns pending",
+              "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "uw.bin", 0); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\uw.bin", 0x8);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtWriteFile", {handle, event, 0, 0, block, buffer, 512, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 512);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an unbuffered async write inside a file returns pending", "[kernel][files]") {
+  KernelFixture fixture(
+      [](const std::filesystem::path& root) { WriteScratch(root, "ui.bin", 1024); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\ui.bin", 0x8);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtWriteFile", {handle, 0, 0, 0, block, buffer, 512, c.AllocQuad(512)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 512);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an unbuffered async read at end of file leaves its block and event alone",
+              "[kernel][files]") {
+  KernelFixture fixture(
+      [](const std::filesystem::path& root) { WriteScratch(root, "ue.bin", 512); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\ue.bin", 0x8);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 512, c.AllocQuad(512)}) ==
+          rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Load32(block) == kPrefill);
+    CHECK(c.Load32(block + 4) == kPrefill);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an unbuffered synchronous read completes inline", "[kernel][files]") {
+  KernelFixture fixture(
+      [](const std::filesystem::path& root) { WriteScratch(root, "us.bin", 1024); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\us.bin", 0x8 | 0x20);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, block, buffer, 512, c.AllocQuad(0)}) == 0);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 512);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an unbuffered async scatter read returns pending", "[kernel][files]") {
+  KernelFixture fixture(
+      [](const std::filesystem::path& root) { WriteScratch(root, "ug.bin", 1024); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle = OpenScratch(c, "scratch:\\ug.bin", 0x8);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    const u32 segments = c.Alloc(8);
+    c.Store32(segments, buffer);
+    c.Store32(segments + 4, 0);
+    CHECK(c.Kernel("NtReadFileScatter", {handle, 0, 0, 0, block, segments, 512, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 512);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an unbuffered async read still queues its APC", "[kernel][files][apc]") {
+  KernelFixture fixture(
+      [](const std::filesystem::path& root) { WriteScratch(root, "ua.bin", 1024); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 routine = RecordingAPC(c);
+    const u32 handle = OpenScratch(c, "scratch:\\ua.bin", 0x8);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, routine, 0x1234, block, buffer, 512,
+                                  c.AllocQuad(0)}) == rex::kernel::X_STATUS_PENDING);
+    CHECK(DeliverAPCs(c) == rex::kernel::X_STATUS_USER_APC);
+    CHECK(g_apc_calls == 1);
+    CHECK(g_apc_context == 0x1234);
+    CHECK(g_apc_status_block == block);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+namespace {
+
+u64 LoadGuestTime(Caller& c, u32 address) {
+  return (static_cast<u64>(c.Load32(address)) << 32) | c.Load32(address + 4);
+}
+
+}  // namespace
+
+REX_TEST_CASE(
+    "files: a file time reads back the same through GetFileAttributesExA and FindFirstFileA",
+    "[kernel][files][xam]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "t.bin", 4); });
+  MountScratch(fixture);
+  auto stat = StateOf(fixture.GetRuntime()).GetFileSystem()->Stat("scratch:\\t.bin");
+  REQUIRE(stat);
+  const u64 write_time = stat->write_time;
+  REQUIRE((write_time >> 32) != (write_time & 0xFFFFFFFF));
+  fixture.RunOnGuestThread([&](Caller& c) {
+    const u32 info = c.Alloc(36);
+    CHECK(c.XAM("GetFileAttributesExA", {0, c.AllocString("scratch:\\t.bin"), info}) == 1);
+    CHECK(LoadGuestTime(c, info + 4) == stat->create_time);
+    CHECK(LoadGuestTime(c, info + 12) == stat->access_time);
+    CHECK(LoadGuestTime(c, info + 20) == write_time);
+
+    const u32 find = c.Alloc(0x140);
+    const u32 handle = c.XAM("FindFirstFileA", {c.AllocString("scratch:\\t.bin"), find});
+    REQUIRE(handle != rex::kernel::kXInvalidHandleValue);
+    CHECK(LoadGuestTime(c, find + 4) == stat->create_time);
+    CHECK(LoadGuestTime(c, find + 12) == stat->access_time);
+    CHECK(LoadGuestTime(c, find + 20) == write_time);
+    c.Kernel("NtClose", {handle});
+  });
+}
+
+namespace {
+
+void CreateSave(Caller& c) {
+  const u64 xuid = rex::xam::CurrentXAM().GetUserProfile().GetXUID();
+  rex::kernel::XCONTENT_AGGREGATE_DATA data{};
+  data.device_id = 1;
+  data.content_type = rex::kernel::XContentType::kSavedGame;
+  std::memcpy(data.file_name_raw, "rexsave", 7);
+  data.xuid = xuid;
+  data.title_id = 0x52455831;
+  REQUIRE(c.GetRuntime().GetContentManager().CreateContent("save", xuid, data));
+}
+
+void WritePackageFile(Caller& c, std::string_view path, u32 size) {
+  const u32 handle =
+      CreateFileHandle(c, path, kReadWriteAccess, kShareAll, kCreateNew, kSynchronousIO);
+  CHECK(WriteAt(c, handle, c.Alloc(size), size, 0) == 0);
+  CHECK(c.Kernel("NtClose", {handle}) == 0);
+}
+
+void CreatePackageFolder(Caller& c, std::string_view path) {
+  const u32 handle = CreateFileHandle(c, path, kReadAccess, kShareAll, kCreateNew,
+                                      kDirectoryFile | kSynchronousIO);
+  CHECK(c.Kernel("NtClose", {handle}) == 0);
+}
+
+bool IsError(u32 status) {
+  return (status & 0xC0000000) == 0xC0000000;
+}
+
+}  // namespace
+
+REX_TEST_CASE("files: a buffered async read in a content package returns pending and completes",
+              "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CreateSave(c);
+    WritePackageFile(c, "save:\\cr.bin", 1024);
+    const u32 handle = OpenFileHandle(c, "save:\\cr.bin", kReadAccess, kShareAll, 0);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 512, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 512);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an async read past the end in a content package returns pending",
+              "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CreateSave(c);
+    WritePackageFile(c, "save:\\ce.bin", 512);
+    const u32 handle = OpenFileHandle(c, "save:\\ce.bin", kReadAccess, kShareAll, 0);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, buffer, 512, c.AllocQuad(512)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Load32(block + 4) == 0);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an async read that fails in a content package returns pending", "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CreateSave(c);
+    CreatePackageFolder(c, "save:\\folder");
+    const u32 routine = RecordingAPC(c);
+    const u32 handle = OpenFileHandle(c, "save:\\folder", kReadAccess, kShareAll, 0);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtReadFile", {handle, event, routine, 0x1234, block, buffer, 512,
+                                  c.AllocQuad(0)}) == rex::kernel::X_STATUS_PENDING);
+    CHECK(IsError(c.Load32(block)));
+    CHECK(c.Load32(block) != rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Load32(block + 4) == 0);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(DeliverAPCs(c) == rex::kernel::X_STATUS_USER_APC);
+    CHECK(g_apc_calls == 1);
+    CHECK(g_apc_status_block == block);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a read that fails on a synchronous handle in a content package returns it",
+              "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CreateSave(c);
+    CreatePackageFolder(c, "save:\\folder");
+    const u32 handle = OpenFileHandle(c, "save:\\folder", kReadAccess, kShareAll, kSynchronousIO);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    const u32 status =
+        c.Kernel("NtReadFile", {handle, 0, 0, 0, block, buffer, 512, c.AllocQuad(0)});
+    CHECK(IsError(status));
+    CHECK(status != rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an async write without write access in a content package is returned",
+              "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CreateSave(c);
+    WritePackageFile(c, "save:\\cd.bin", 512);
+    const u32 handle = OpenFileHandle(c, "save:\\cd.bin", kReadAccess, kShareAll, 0);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtWriteFile", {handle, event, 0, 0, block, buffer, 512, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_ACCESS_DENIED);
+    CHECK(c.Load32(block) == kPrefill);
+    CHECK(c.Load32(block + 4) == kPrefill);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_TIMEOUT);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an async write in a content package returns pending", "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CreateSave(c);
+    WritePackageFile(c, "save:\\cw.bin", 512);
+    const u32 handle = OpenFileHandle(c, "save:\\cw.bin", kReadWriteAccess, kShareAll, 0);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(512);
+    CHECK(c.Kernel("NtWriteFile", {handle, event, 0, 0, block, buffer, 512, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 512);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an async read is pending in an STFS package and inline in a game folder",
+              "[kernel]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::ofstream out(root / "g.bin", std::ios::binary);
+    out.write("folder!!", 8);
+  });
+  namespace fs = rex::filesystem;
+  auto* file_system = StateOf(fixture.GetRuntime()).GetFileSystem();
+  REQUIRE(file_system);
+  REQUIRE(file_system->Mount({"\\Device\\Package",
+                              fs::ProviderType::kSTFS,
+                              rex::test::GetFixtureFolder() / "stfs_con.bin",
+                              fs::MountFlags::kNone,
+                              {},
+                              {},
+                              {},
+                              {}}));
+  REQUIRE(file_system->Link("package:", "\\Device\\Package"));
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 block = PrefilledBlock(c);
+    const u32 buffer = c.Alloc(8);
+    const u32 package = OpenFileHandle(c, "package:\\a.txt", kReadAccess, kShareAll, 0);
+    CHECK(c.Kernel("NtReadFile", {package, 0, 0, 0, block, buffer, 6, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 6);
+    CHECK(c.Kernel("NtClose", {package}) == 0);
+
+    const u32 folder = OpenFileHandle(c, "game:\\g.bin", kReadAccess, kShareAll, 0);
+    CHECK(c.Kernel("NtReadFile", {folder, 0, 0, 0, block, buffer, 8, c.AllocQuad(0)}) == 0);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 8);
+    CHECK(c.Kernel("NtClose", {folder}) == 0);
+  });
+}
+
+namespace {
+
+void CreateCacheDevice(Caller& c, u32 partition) {
+  const u32 block = AllocSTFSParameters(c, "\\Device\\cache0", partition);
+  CHECK(c.Kernel("StfsCreateDevice", {block, kSTFSParametersSize, 0}) == 0);
+  CHECK(c.Kernel("ObCreateSymbolicLink",
+                 {AllocAnsi(c, "\\??\\cache:"), AllocAnsi(c, "\\Device\\cache0")}) == 0);
+}
+
+void FormatFATX(Caller& c, u32 partition) {
+  const u32 header = c.Alloc(12);
+  std::memcpy(Host(c, header), "XTAF", 4);
+  c.Store32(header + 4, 0x12345678);
+  c.Store32(header + 8, 0x80);
+  CHECK(WriteAt(c, partition, header, 12, 0) == 0);
+  CHECK(c.Kernel("ObCreateSymbolicLink",
+                 {AllocAnsi(c, "\\??\\fatx:"), AllocAnsi(c, "\\Device\\Harddisk0\\Cache0")}) == 0);
+}
+
+}  // namespace
+
+REX_TEST_CASE("files: an async read of a file on an STFS device returns pending", "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    CreateCacheDevice(c, raw);
+    WriteCacheFile(c, "cache:\\b.bin", FillBytes(c, 16, 0x50));
+
+    const u32 handle = OpenFileHandle(c, "cache:\\b.bin", kReadAccess, kShareAll, 0);
+    const u32 event = NewEvent(c);
+    const u32 block = PrefilledBlock(c);
+    CHECK(c.Kernel("NtReadFile", {handle, event, 0, 0, block, c.Alloc(16), 16, c.AllocQuad(0)}) ==
+          rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(block) == 0);
+    CHECK(c.Load32(block + 4) == 16);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+
+    CHECK(ReadAsync(c, "\\Device\\cache0\\b.bin", 16) == rex::kernel::X_STATUS_PENDING);
+
+    const u32 directory = OpenFileHandle(c, "cache:\\", kReadAccess, kShareAll, kDirectoryFile);
+    const u32 attributes = c.AllocAttributes("b.bin");
+    c.Store32(attributes, directory);
+    const u32 handle_ptr = c.Alloc(4);
+    REQUIRE(c.Kernel("NtCreateFile", {handle_ptr, kReadAccess, attributes, c.Alloc(8), 0, 0,
+                                      kShareAll, 1, 0}) == 0);
+    const u32 relative = c.Load32(handle_ptr);
+    const u32 relative_block = c.Alloc(8);
+    CHECK(c.Kernel("NtReadFile", {relative, 0, 0, 0, relative_block, c.Alloc(16), 16,
+                                  c.AllocQuad(0)}) == rex::kernel::X_STATUS_PENDING);
+    CHECK(c.Load32(relative_block) == 0);
+    CHECK(c.Load32(relative_block + 4) == 16);
+    CHECK(c.Kernel("NtClose", {relative}) == 0);
+    CHECK(c.Kernel("NtClose", {directory}) == 0);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: a synchronous read of a file on an STFS device returns its status",
+              "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    CreateCacheDevice(c, raw);
+    WriteCacheFile(c, "cache:\\b.bin", FillBytes(c, 16, 0x50));
+    const u32 handle = OpenFileHandle(c, "cache:\\b.bin", kReadAccess, kShareAll, kSynchronousIO);
+    const u32 block = c.Alloc(8);
+    const u32 buffer = c.Alloc(16);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, block, buffer, 16, c.AllocQuad(0)}) == 0);
+    CHECK(c.Load32(block + 4) == 16);
+    CHECK(c.Kernel("NtReadFile", {handle, 0, 0, 0, block, buffer, 16, c.AllocQuad(16)}) ==
+          rex::kernel::X_STATUS_END_OF_FILE);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: reads of the partition under an STFS device complete inline", "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    CreateCacheDevice(c, raw);
+    CHECK(ReadAsync(c, "\\Device\\Harddisk0\\Cache0", 16) == 0);
+    FormatFATX(c, raw);
+    WriteCacheFile(c, "fatx:\\d.bin", FillBytes(c, 16, 0x60));
+    CHECK(ReadAsync(c, "fatx:\\d.bin", 16) == 0);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: an STFS device and its partition hold separate files", "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    CreateCacheDevice(c, raw);
+    const u32 bytes = FillBytes(c, 16, 0x70);
+    WriteCacheFile(c, "cache:\\b.bin", bytes);
+    CHECK_FALSE(CacheFileExists(c, "\\Device\\Harddisk0\\Cache0\\b.bin"));
+    FormatFATX(c, raw);
+    WriteCacheFile(c, "fatx:\\d.bin", bytes);
+    CHECK_FALSE(CacheFileExists(c, "cache:\\d.bin"));
+    CheckCacheFile(c, "cache:\\b.bin", bytes);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: StfsCreateDevice refuses a device name that is a mount", "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = OpenCachePartition(c);
+    const u32 block = AllocSTFSParameters(c, "\\Device\\Harddisk0\\Partition1", raw);
+    CHECK(c.Kernel("StfsCreateDevice", {block, kSTFSParametersSize, 0}) ==
+          rex::kernel::X_STATUS_OBJECT_NAME_COLLISION);
+    CHECK(c.Kernel("NtClose", {raw}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: CompareFileTime orders two times that differ only in the high half",
+              "[kernel][files][xam]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 lower = c.AllocQuad(0x0000000100000005);
+    const u32 higher = c.AllocQuad(0x0000000200000005);
+    CHECK(c.XAM("CompareFileTime", {lower, higher}) == 0xFFFFFFFFu);
+    CHECK(c.XAM("CompareFileTime", {higher, lower}) == 1);
+    CHECK(c.XAM("CompareFileTime", {lower, lower}) == 0);
+    const u32 low_big = c.AllocQuad(0x00000001FFFFFFFF);
+    CHECK(c.XAM("CompareFileTime", {low_big, higher}) == 0xFFFFFFFFu);
+  });
+}
+
+namespace {
+
+u32 NtToDos(rex::kernel::X_STATUS status) {
+  return rex::kernel::xboxkrnl::RtlNtStatusToDosError(status);
+}
+
+rex::kernel::ICallingThread& CallingThread(Caller& c) {
+  return *c.GetRuntime().GetThreadRegistry().GetCallingThread();
+}
+
+constexpr u32 kSentinelError = 0x4321;
+
+}  // namespace
+
+REX_TEST_CASE("files: CreateDirectoryA creates one level and fails on a missing parent",
+              "[kernel][files][xam]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "t.bin", 4); });
+  MountScratch(fixture);
+  auto* file_system = StateOf(fixture.GetRuntime()).GetFileSystem();
+  fixture.RunOnGuestThread([&](Caller& c) {
+    CallingThread(c).SetLastError(kSentinelError);
+    CHECK(c.XAM("CreateDirectoryA", {c.AllocString("scratch:\\one"), 0}) == 1);
+    CHECK(file_system->Stat("scratch:\\one"));
+
+    CallingThread(c).SetLastError(kSentinelError);
+    CHECK(c.XAM("CreateDirectoryA", {c.AllocString("scratch:\\missing\\two"), 0}) == 0);
+    CHECK(CallingThread(c).GetLastError() == NtToDos(rex::kernel::X_STATUS_OBJECT_PATH_NOT_FOUND));
+    CHECK_FALSE(file_system->Stat("scratch:\\missing"));
+  });
+}
+
+REX_TEST_CASE("files: CreateDirectoryA fails on an existing folder or file",
+              "[kernel][files][xam]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "t.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    CHECK(c.XAM("CreateDirectoryA", {c.AllocString("scratch:\\dir"), 0}) == 1);
+    CallingThread(c).SetLastError(kSentinelError);
+    CHECK(c.XAM("CreateDirectoryA", {c.AllocString("scratch:\\dir"), 0}) == 0);
+    CHECK(CallingThread(c).GetLastError() == NtToDos(rex::kernel::X_STATUS_OBJECT_NAME_COLLISION));
+    CallingThread(c).SetLastError(kSentinelError);
+    CHECK(c.XAM("CreateDirectoryA", {c.AllocString("scratch:\\t.bin"), 0}) == 0);
+    CHECK(CallingThread(c).GetLastError() == NtToDos(rex::kernel::X_STATUS_OBJECT_NAME_COLLISION));
+  });
+}
+
+REX_TEST_CASE("files: GetFileAttributesExA on a missing file sets the last error",
+              "[kernel][files][xam]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "t.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 info = c.Alloc(36);
+    CallingThread(c).SetLastError(kSentinelError);
+    CHECK(c.XAM("GetFileAttributesExA", {0, c.AllocString("scratch:\\absent.bin"), info}) == 0);
+    CHECK(CallingThread(c).GetLastError() == NtToDos(rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND));
+  });
+}
+
+REX_TEST_CASE(
+    "files: basic information is set but not queried, and a file refuses the directory bit",
+    "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::ofstream out(root / "data.bin", std::ios::binary);
+    out.put(0);
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    constexpr u32 kBasicInformation = 4;
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("game:\\data.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 info = c.Alloc(40);
+    // As on the console, basic information can be set but not queried.
+    CHECK(c.Kernel("NtQueryInformationFile", {handle, status_block, info, 40, kBasicInformation}) ==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("NtQueryInformationFile", {handle, status_block, info, 36, kBasicInformation}) ==
+          rex::kernel::X_STATUS_INFO_LENGTH_MISMATCH);
+    // The directory bit can't be set on a file.
+    c.Store32(info + 0x20, 0x10);
+    CHECK(c.Kernel("NtSetInformationFile", {handle, status_block, info, 40, kBasicInformation}) ==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(status_block) == rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: setting basic information keeps the attributes", "[kernel][files]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root, "b.bin", 4); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    constexpr u32 kBasicInformation = 4;
+    constexpr u32 kNetworkOpenInformation = 34;
+    constexpr u32 kAttributesOffset = 0x30;
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 status_block = c.Alloc(8);
+    CHECKED_ELSE(c.Kernel("NtCreateFile",
+                          {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\b.bin"),
+                           status_block, 0, 0, 3, 1, 0x20}) == 0) {
+      FAIL_CHECK("the check above failed");
+      return;
+    }
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 open_info = c.Alloc(56);
+    REQUIRE(c.Kernel("NtQueryInformationFile",
+                     {handle, status_block, open_info, 56, kNetworkOpenInformation}) == 0);
+    const u32 attributes = c.Load32(open_info + kAttributesOffset);
+    // Read only, hidden and system: as on the console, the file keeps none of them.
+    const u32 info = c.Alloc(40);
+    c.Store32(info + 0x20, 0x07);
+    c.Store32(status_block + 4, 0xCDCDCDCD);
+    CHECK(c.Kernel("NtSetInformationFile", {handle, status_block, info, 40, kBasicInformation}) ==
+          0);
+    CHECK(c.Load32(status_block) == 0);
+    CHECK(c.Load32(status_block + 4) == 40);
+    CHECK(c.Kernel("NtQueryInformationFile",
+                   {handle, status_block, open_info, 56, kNetworkOpenInformation}) == 0);
+    CHECK(c.Load32(status_block + 4) == 56);
+    CHECK(c.Load32(open_info + kAttributesOffset) == attributes);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("files: IoDismountVolumeByFileHandle checks the handle and leaves the file readable",
+              "[kernel]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    CHECK(c.Kernel("ObCreateSymbolicLink", {AllocAnsi(c, "\\??\\cache:"),
+                                            AllocAnsi(c, "\\Device\\Harddisk0\\Cache0")}) == 0);
+    const u32 bytes = FillBytes(c, 16, 0x30);
+    WriteCacheFile(c, "cache:\\d.bin", bytes);
+    const u32 handle = CreateFileHandle(c, "cache:\\d.bin", kReadWriteAccess, 0, 1, 0x20);
+    CHECK(c.Kernel("IoDismountVolumeByFileHandle", {handle}) == rex::kernel::X_STATUS_SUCCESS);
+    const u32 read = c.Alloc(16);
+    CHECK(ReadAt(c, handle, read, 16, 0) == 0);
+    CHECK(ReadBytes(c, read, 16) == ReadBytes(c, bytes, 16));
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+    CHECK(c.Kernel("IoDismountVolumeByFileHandle", {handle}) == kInvalidHandle);
+
+    const u32 event_ptr = c.Alloc(4);
+    REQUIRE(c.Kernel("NtCreateEvent", {event_ptr, 0, 0, 0}) == 0);
+    const u32 event = c.Load32(event_ptr);
+    CHECK(c.Kernel("IoDismountVolumeByFileHandle", {event}) ==
+          rex::kernel::X_STATUS_OBJECT_TYPE_MISMATCH);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("ObDeleteSymbolicLink", {AllocAnsi(c, "\\??\\cache:")}) == 0);
+  });
+}
