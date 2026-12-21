@@ -437,6 +437,7 @@ class VulkanPresenter final : public Presenter {
   PaintContext paint_context_;
 #if REX_PLATFORM_ANDROID
   bool android_first_present_logged_ = false;
+  bool android_first_guest_present_logged_ = false;
 #endif
 };
 

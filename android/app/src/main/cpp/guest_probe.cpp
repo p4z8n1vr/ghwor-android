@@ -10,6 +10,7 @@
 #include <rex/gpu/graphics_system.h>
 #include <rex/gpu/xenos_graphics_driver.h>
 #include <rex/xenos/format.h>
+#include <rex/xenos/fetch.h>
 #include <rex/xenos/packet.h>
 #include <rex/xenos/register.h>
 #include <rex/xenos/ucode.h>
@@ -58,6 +59,8 @@ struct LogcatSink final : rex::log::ILogSink {
     std::atomic_bool xenos_presented{false};
     std::atomic_bool xenos_draw_completed{false};
     std::atomic_bool xenos_background_completed{false};
+    std::atomic_bool xenos_guest_refreshed{false};
+    std::atomic_bool xenos_guest_presented{false};
     void Write(const rex::log::Message& m) override {
         if (m.text.find("Android Xenos Vulkan: vkQueuePresentKHR succeeded") !=
             std::string_view::npos) {
@@ -70,6 +73,14 @@ struct LogcatSink final : rex::log::ILogSink {
         if (m.text.find("Xenos Vulkan diagnostic draw completed: vertices=6 pixel_shader=1 vertex_fetch0=1")
                 != std::string_view::npos) {
             xenos_background_completed.store(true, std::memory_order_release);
+        }
+        if (m.text.find("Xenos Vulkan diagnostic swap refreshed: 128x128") !=
+                std::string_view::npos) {
+            xenos_guest_refreshed.store(true, std::memory_order_release);
+        }
+        if (m.text.find("Android Xenos Vulkan: guest output vkQueuePresentKHR succeeded") !=
+                std::string_view::npos) {
+            xenos_guest_presented.store(true, std::memory_order_release);
         }
         __android_log_print(ANDROID_LOG_INFO, kTag, "SDK [%.*s] %.*s",
             static_cast<int>(m.category.size()), m.category.empty() ? "" : m.category.data(),
@@ -209,7 +220,8 @@ struct PhysicalAllocationGuard {
 };
 
 void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
-                    rex::kernel::GuestAddressSpace& memory, LogcatSink& sink) {
+                    rex::kernel::GuestAddressSpace& memory, LogcatSink& sink,
+                    SDL_Window* window) {
     using namespace rex;
     GuestLog("START Xenos Vulkan command processor synthetic ring");
     const u32 allocation = memory.SystemHeapAlloc(0x2000, 0x1000,
@@ -246,7 +258,12 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     // Even a partially failed attachment must be cleaned up before title or
     // memory is destroyed.
     AttachedTitleGuard attached{graphics};
-    RequireResult(graphics.AttachTitle(TitleInfo{}, title, title, title),
+    // The original test pattern is square; retain its aspect ratio when
+    // the Vulkan presenter scales it to the Android window.
+    TitleInfo title_info{};
+    title_info.video_mode.width = kSide;
+    title_info.video_mode.height = kSide;
+    RequireResult(graphics.AttachTitle(title_info, title, title, title),
                   "Xenos Vulkan AttachTitle / command processor initialization");
     GuestLog("PASS Xenos Vulkan command processor initialized");
 
@@ -576,6 +593,127 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
             "EDRAM readback did not contain the full framebuffer");
     GuestLog("PASS Xenos EDRAM resolve and RGBA8 framebuffer readback");
     GuestLog("PASS Xenos triangle pixel colors and raster coverage");
+
+    // Use the *same* verified EDRAM resolve, with no CPU upload or host drawing
+    // of the pattern. The Xenos texture cache reads this tiled RGBA8 resource.
+    GuestLog("START Xenos PM4_XE_SWAP from resolved framebuffer");
+    sink.xenos_guest_refreshed.store(false, std::memory_order_relaxed);
+    sink.xenos_guest_presented.store(false, std::memory_order_relaxed);
+    Require((frame_physical >> 12) != 0, "PM4 swap framebuffer page is zero");
+    xenos::TextureFetch frontbuffer{};
+    frontbuffer.type = xenos::FetchConstantType::kTexture;
+    frontbuffer.sign_x = xenos::TextureSign::kUnsigned;
+    frontbuffer.sign_y = xenos::TextureSign::kUnsigned;
+    frontbuffer.sign_z = xenos::TextureSign::kUnsigned;
+    frontbuffer.sign_w = xenos::TextureSign::kUnsigned;
+    frontbuffer.clamp_x = xenos::ClampMode::kClampToEdge;
+    frontbuffer.clamp_y = xenos::ClampMode::kClampToEdge;
+    frontbuffer.clamp_z = xenos::ClampMode::kClampToEdge;
+    frontbuffer.pitch = kSide / 32;
+    frontbuffer.tiled = 1;
+    frontbuffer.format = xenos::TextureFormat::k_8_8_8_8;
+    frontbuffer.endianness = xenos::Endian::kNone;
+    frontbuffer.base_address = frame_physical >> 12;
+    frontbuffer.size_2d.width = kSide - 1;
+    frontbuffer.size_2d.height = kSide - 1;
+    frontbuffer.dimension = xenos::DataDimension::k2DOrStacked;
+    frontbuffer.swizzle = xenos::REXGPU_SWIZZLE_RGBA;
+    frontbuffer.mag_filter = xenos::TextureFilter::kPoint;
+    frontbuffer.min_filter = xenos::TextureFilter::kPoint;
+    frontbuffer.mip_filter = xenos::TextureFilter::kBaseMap;
+    reg(R::SHADER_CONSTANT_FETCH_00_0, frontbuffer.dword_0);
+    reg(R::SHADER_CONSTANT_FETCH_00_1, frontbuffer.dword_1);
+    reg(R::SHADER_CONSTANT_FETCH_00_2, frontbuffer.dword_2);
+    reg(R::SHADER_CONSTANT_FETCH_00_3, frontbuffer.dword_3);
+    reg(R::SHADER_CONSTANT_FETCH_00_4, frontbuffer.dword_4);
+    reg(R::SHADER_CONSTANT_FETCH_00_5, frontbuffer.dword_5);
+
+    const u32 swap_fence = completion + 8;
+    put(swap_fence, 0);
+    emit(xenos::BuildPacketType3(xenos::PM4_XE_SWAP, 4));
+    emit(xenos::kSwapSignature);
+    emit(frame_physical);
+    emit(kSide);
+    emit(kSide);
+    emit(xenos::BuildPacketType3(xenos::PM4_EVENT_WRITE_SHD, 3));
+    emit(0);
+    emit(swap_fence | swap);
+    emit(0x7E570005u);
+    graphics.WriteRegister(std::to_underlying(R::CP_RB_WPTR), wptr);
+
+    const auto swap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (get(writeback) != wptr && std::chrono::steady_clock::now() < swap_deadline) {
+        SDL_PumpEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+        "Xenos swap: wptr=%u rptr=%u fence=%08x refreshed=%d",
+        wptr, get(writeback), get(swap_fence),
+        int(sink.xenos_guest_refreshed.load(std::memory_order_acquire)));
+    Require(get(writeback) == wptr, "PM4_XE_SWAP ring timeout");
+    Require(get(swap_fence) == 0x7E570005u, "PM4_XE_SWAP completion fence mismatch");
+    Require(sink.xenos_guest_refreshed.load(std::memory_order_acquire),
+            "PM4_XE_SWAP failed to refresh guest output");
+    GuestLog("PASS Xenos PM4_XE_SWAP refreshed resolved 128x128 framebuffer");
+
+    // The Xenos presentation host has no SDL RequestPaint callback, so the SDL
+    // main thread explicitly calls its normal Begin/EndPresent path.
+    int last_width = 0, last_height = 0;
+    SDL_GetWindowSizeInPixels(window, &last_width, &last_height);
+    auto present = [&] {
+        int width = 0, height = 0;
+        if (SDL_GetWindowSizeInPixels(window, &width, &height) &&
+            width > 0 && height > 0) {
+            if (last_width != width || last_height != height) {
+                last_width = width;
+                last_height = height;
+                graphics.ResizeSurface(static_cast<u32>(width), static_cast<u32>(height));
+            }
+            if (graphics.BeginPresent()) graphics.EndPresent();
+        }
+    };
+    const auto present_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (!sink.xenos_guest_presented.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < present_deadline) {
+        SDL_PumpEvents();
+        present();
+        SDL_Delay(16);
+    }
+    // A successful blank-window present from the earlier test cannot satisfy
+    // this condition: the presenter must have recorded a guest-image draw.
+    Require(sink.xenos_guest_presented.load(std::memory_order_acquire),
+            "Xenos swap did not present the guest image");
+    GuestLog("PASS Xenos resolved framebuffer presented through Android Vulkan swapchain");
+    GuestLog("Visible synthetic frame: touch or press a key to finish, or wait 30 seconds");
+
+    // Hold live Vulkan resources while the user observes the guest frame.
+    // Drain pre-existing input rather than ending the hold on the launch tap.
+    SDL_Event event;
+    bool done = false;
+    while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+            done = true;
+    }
+    const auto hold_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!done && std::chrono::steady_clock::now() < hold_deadline) {
+        while (SDL_PollEvent(&event)) {
+            switch (event.type) {
+                case SDL_EVENT_QUIT:
+                case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
+                case SDL_EVENT_FINGER_DOWN:
+                case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                case SDL_EVENT_KEY_DOWN:
+                    done = true;
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (!done) {
+            present();
+            SDL_Delay(33);
+        }
+    }
 }
 
 void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink,
@@ -653,7 +791,7 @@ void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink,
     Require(sink.xenos_presented.load(std::memory_order_relaxed),
             "Xenos Vulkan: no successful vkQueuePresentKHR observed");
     GuestLog("PASS Xenos Vulkan swapchain presentation");
-    CheckXenosRing(*graphics->AsXenos(), memory, sink);
+    CheckXenosRing(*graphics->AsXenos(), memory, sink, window);
 }
 } // namespace
 
@@ -672,5 +810,5 @@ void RunGuestProbe(SDL_Window* window) {
     rex::kernel::GuestAddressSpace memory;
     CheckGuestMemoryAndDispatch(memory);
     CheckXenosVulkan(window, sink, memory);
-    GuestLog("ALL PASS ReXGlue guest and Xenos framebuffer probe");
+    GuestLog("ALL PASS ReXGlue guest and Xenos swap probe");
 }

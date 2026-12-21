@@ -1082,6 +1082,9 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
   }
 
   bool swapchain_image_pass_begun = false;
+#if REX_PLATFORM_ANDROID
+  bool android_guest_output_drawn = false;
+#endif
 
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
@@ -1281,6 +1284,9 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
         }
 
         dfn.vkCmdDraw(draw_command_buffer, 4, 1, 0, 0);
+#if REX_PLATFORM_ANDROID
+        android_guest_output_drawn = true;
+#endif
 
         if (swapchain_image_clear_needed && guest_output_flow.letterbox_clear_rectangle_count) {
           VkClearRect letterbox_clear_vulkan_rectangles[GuestOutputPaintFlow::kMaxClearRectangles];
@@ -1431,6 +1437,11 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
       (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR)) {
     android_first_present_logged_ = true;
     REXUI_INFO("Android Xenos Vulkan: vkQueuePresentKHR succeeded");
+  }
+  if (android_guest_output_drawn && !android_first_guest_present_logged_ &&
+      (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR)) {
+    android_first_guest_present_logged_ = true;
+    REXUI_INFO("Android Xenos Vulkan: guest output vkQueuePresentKHR succeeded");
   }
 #endif
   switch (present_result) {

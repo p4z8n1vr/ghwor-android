@@ -2271,7 +2271,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
   u32 display_height = std::max(static_cast<u32>(1), video_mode.height);
   TryParsePresentAspect(GetXenosSettings().present_aspect.Get(), display_width, display_height);
 
-  presenter->RefreshGuestOutput(
+  const bool guest_output_refreshed = presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
        swap_post_effect,
@@ -2752,10 +2752,17 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
         }
 
         // Everything submits before the image returns to the presenter, release barrier included.
-        EndSubmission(true);
-        return true;
+        return EndSubmission(true);
       });
 
+  if (GetVulkanSettings().diagnostic_sync_draw.Get()) {
+    if (guest_output_refreshed) {
+      REXGPU_INFO("Xenos Vulkan diagnostic swap refreshed: {}x{}", guest_output_width,
+                  guest_output_height);
+    } else {
+      REXGPU_ERROR("Xenos Vulkan diagnostic swap refresh failed");
+    }
+  }
   // The frame ends even without presenting, otherwise per frame resources leak.
   EndSubmission(true);
 }
