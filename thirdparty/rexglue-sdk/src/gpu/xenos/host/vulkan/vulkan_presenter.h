@@ -438,6 +438,7 @@ class VulkanPresenter final : public Presenter {
 #if REX_PLATFORM_ANDROID
   bool android_first_present_logged_ = false;
   bool android_first_guest_present_logged_ = false;
+  u64 android_diagnostic_guest_presents_ = 0;
 #endif
 };
 

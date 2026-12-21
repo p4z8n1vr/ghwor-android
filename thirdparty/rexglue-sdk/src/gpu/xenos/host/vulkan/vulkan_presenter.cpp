@@ -1443,6 +1443,14 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
     android_first_guest_present_logged_ = true;
     REXUI_INFO("Android Xenos Vulkan: guest output vkQueuePresentKHR succeeded");
   }
+  // Diagnostic only. Successful host presents may repeat the same guest frame.
+  if (settings_.diagnostic_sync_draw.Get() && android_guest_output_drawn &&
+      (present_result == VK_SUCCESS || present_result == VK_SUBOPTIMAL_KHR)) {
+    if (++android_diagnostic_guest_presents_ % 30 == 0) {
+      REXUI_INFO("Android Xenos Vulkan diagnostic guest present checkpoint: {}",
+                 android_diagnostic_guest_presents_);
+    }
+  }
 #endif
   switch (present_result) {
     case VK_SUCCESS:

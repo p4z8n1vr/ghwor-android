@@ -41,6 +41,7 @@
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
+#include <functional>
 #include <string_view>
 #include <vector>
 #include <memory>
@@ -73,9 +74,15 @@ struct LogcatSink final : rex::log::ILogSink {
     std::atomic_bool xenos_background_completed{false};
     std::atomic_bool xenos_guest_refreshed{false};
     std::atomic_bool xenos_guest_presented{false};
+    std::atomic<rex::u32> xenos_refresh_count{0};
+    std::atomic<rex::u32> xenos_present_checkpoints{0};
     std::atomic_bool audio_device_opened{false};
     std::atomic_bool hid_initialized{false};
     void Write(const rex::log::Message& m) override {
+        if (m.text.find("Android Xenos Vulkan diagnostic guest present checkpoint:") !=
+                std::string_view::npos) {
+            xenos_present_checkpoints.fetch_add(1, std::memory_order_release);
+        }
         if (m.text.find("Playing on ") != std::string_view::npos)
             audio_device_opened.store(true, std::memory_order_release);
         if (m.text.find("SDL input driver initialized") != std::string_view::npos)
@@ -95,6 +102,7 @@ struct LogcatSink final : rex::log::ILogSink {
         if (m.text.find("Xenos Vulkan diagnostic swap refreshed: 128x128") !=
                 std::string_view::npos) {
             xenos_guest_refreshed.store(true, std::memory_order_release);
+            xenos_refresh_count.fetch_add(1, std::memory_order_release);
         }
         if (m.text.find("Android Xenos Vulkan: guest output vkQueuePresentKHR succeeded") !=
                 std::string_view::npos) {
@@ -439,7 +447,8 @@ void CheckKernelProbe() {
 
 // Execute the existing original geometry probe from the live synthetic guest.
 void CheckXenosRing(PPCContext& guest_ctx, rex::u8* guest_base,
-                    rex::kernel::GuestAddressSpace& memory, LogcatSink& sink) {
+                    rex::kernel::GuestAddressSpace& memory, LogcatSink& sink,
+                    const std::function<void(rex::u32)>& tick) {
     using namespace rex;
     GuestLog("START Xenos Vulkan command processor synthetic ring");
     const u32 allocation = memory.SystemHeapAlloc(0x2000, 0x1000,
@@ -478,7 +487,15 @@ void CheckXenosRing(PPCContext& guest_ctx, rex::u8* guest_base,
     };
     GuestLog("PASS live title kernel GPU ring setup and PPC MMIO route");
     constexpr u32 swap = std::to_underlying(xenos::Endian::k8in32);
-    u32 wptr = 0;
+    constexpr u32 kRingWords = 1024; // 1 << (9+3) bytes / 4.
+    u32 wptr = 0, ring_wraps = 0;
+    auto emit = [&](u32 word) {
+        const u32 next = (wptr + 1) & (kRingWords - 1);
+        Require(next != get(writeback), "synthetic ring would overrun consumer");
+        put(ring + 4 * wptr, word);
+        wptr = next;
+        if (!wptr) ++ring_wraps;
+    };
     auto submit = [&](u32 destination, u32 value, u32 fence) {
         // Original synthetic data sent via real GPU register / packet handling.
         const u32 packets[] = {
@@ -491,7 +508,7 @@ void CheckXenosRing(PPCContext& guest_ctx, rex::u8* guest_base,
             fence,
         };
         for (u32 word : packets) {
-            put(ring + 4 * wptr++, word);
+            emit(word);
         }
         write_reg(std::to_underlying(xenos::Register::CP_RB_WPTR), wptr);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -544,10 +561,6 @@ void CheckXenosRing(PPCContext& guest_ctx, rex::u8* guest_base,
 
     // All register writes are emitted as Type 0 packets on the already tested
     // ring, rather than reaching inside the driver from the app.
-    auto emit = [&](u32 word) {
-        Require(wptr < 1024, "synthetic draw exceeds ring capacity");
-        put(ring + 4 * wptr++, word);
-    };
     auto reg = [&](xenos::Register name, u32 word) {
         emit(xenos::BuildPacketType0(std::to_underlying(name), 1));
         emit(word);
@@ -868,15 +881,127 @@ void CheckXenosRing(PPCContext& guest_ctx, rex::u8* guest_base,
     Require(sink.xenos_guest_presented.load(std::memory_order_acquire),
             "live title swap did not present guest image");
     GuestLog("PASS live title guest framebuffer presented by SDK graphics system");
-    std::this_thread::sleep_for(std::chrono::seconds(1));
+    // The original geometry is repainted with alternating colors, resolved,
+    // and swapped every iteration. Fences prevent premature ring reuse.
+    using Clock = std::chrono::steady_clock;
+    using namespace std::chrono_literals;
+    constexpr u32 kStressFrames = 180;
+    constexpr auto period = 33333us;
+    const auto start = Clock::now();
+    const auto hard_deadline = start + 90s;
+    const u32 start_refresh = sink.xenos_refresh_count.load(std::memory_order_acquire);
+    const u32 start_present = sink.xenos_present_checkpoints.load(std::memory_order_acquire);
+    const u32 start_wraps = ring_wraps;
+    u32 late_frames = 0;
+    long long total_work_us = 0, max_work_us = 0;
+    constexpr Pixel amber{230, 128, 26, 255};
+    tick(0);
+    GuestLog("START stability: 180 original rendered frames, target 30 Hz");
+    for (u32 frame = 1; frame <= kStressFrames; ++frame) {
+        Require(Clock::now() < hard_deadline, "continuous rendering 90-second deadline");
+        const auto frame_start = Clock::now();
+        const Pixel& expected = (frame & 1) ? amber : triangle_rgba;
+        const u32 previous_refresh = sink.xenos_refresh_count.load(std::memory_order_acquire);
+        const u32 fence = 0x53540000u | frame;
+
+        mode.edram_mode = xenos::EDRAMMode::kColorDepth;
+        reg(R::RB_MODECONTROL, mode.value);
+        set_fetch(background_address, static_cast<u32>(background_vertices.size()));
+        reg(R::VGT_MAX_VTX_INDX, 5);
+        set_color(16.f / 255.f, 32.f / 255.f, 64.f / 255.f);
+        emit_draw(xenos::PrimitiveType::kTriangleList, 6);
+        set_fetch(vertex_address, static_cast<u32>(vertices.size()));
+        reg(R::VGT_MAX_VTX_INDX, 2);
+        set_color(expected[0] / 255.f, expected[1] / 255.f, expected[2] / 255.f);
+        emit_draw(xenos::PrimitiveType::kTriangleList, 3);
+
+        set_fetch(resolve_rect_address, static_cast<u32>(resolve_vertices.size()));
+        mode.edram_mode = xenos::EDRAMMode::kCopy;
+        reg(R::RB_MODECONTROL, mode.value);
+        reg(R::RB_COPY_CONTROL, copy.value);
+        reg(R::RB_COPY_DEST_INFO, dest.value);
+        reg(R::RB_COPY_DEST_PITCH, pitch.value);
+        reg(R::RB_COPY_DEST_BASE, frame_physical);
+        emit_draw(xenos::PrimitiveType::kRectangleList, 3);
+
+        reg(R::SHADER_CONSTANT_FETCH_00_0, frontbuffer.dword_0);
+        reg(R::SHADER_CONSTANT_FETCH_00_1, frontbuffer.dword_1);
+        reg(R::SHADER_CONSTANT_FETCH_00_2, frontbuffer.dword_2);
+        reg(R::SHADER_CONSTANT_FETCH_00_3, frontbuffer.dword_3);
+        reg(R::SHADER_CONSTANT_FETCH_00_4, frontbuffer.dword_4);
+        reg(R::SHADER_CONSTANT_FETCH_00_5, frontbuffer.dword_5);
+        emit(xenos::BuildPacketType3(xenos::PM4_XE_SWAP, 4));
+        emit(xenos::kSwapSignature);
+        emit(frame_physical);
+        emit(kSide);
+        emit(kSide);
+        put(swap_fence, 0);
+        emit(xenos::BuildPacketType3(xenos::PM4_EVENT_WRITE_SHD, 3));
+        emit(0);
+        emit(swap_fence | swap);
+        emit(fence);
+        write_reg(std::to_underlying(R::CP_RB_WPTR), wptr);
+        const auto deadline = Clock::now() + 5s;
+        while (get(writeback) != wptr && Clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        Require(get(writeback) == wptr && get(swap_fence) == fence,
+                "continuous rendering ring/fence timeout");
+        Require(sink.xenos_refresh_count.load(std::memory_order_acquire) == previous_refresh + 1,
+                "continuous rendering guest output refresh missing");
+        const Pixel actual = read_pixel(tile_origin(64, 64));
+        if (!matches(actual, expected)) {
+            print_pixel("stability-actual", actual);
+            print_pixel("stability-expected", expected);
+            throw std::runtime_error("continuous rendering stale/wrong triangle color");
+        }
+        Require(matches(read_pixel(tile_origin(0, 0)), background_rgba),
+                "continuous rendering background mismatch");
+        if (frame % 30 == 0) {
+            u32 foreground = 0, background = 0;
+            for (u32 offset = 0; offset < kFrameBytes; offset += 4) {
+                const auto pixel = read_pixel(offset);
+                if (matches(pixel, expected)) ++foreground;
+                else if (matches(pixel, background_rgba)) ++background;
+            }
+            Require(foreground >= 2750 && foreground <= 3650 &&
+                        foreground + background == kSide * kSide,
+                    "continuous rendering framebuffer coverage");
+        }
+        tick(frame);
+        const auto work = std::chrono::duration_cast<std::chrono::microseconds>(
+            Clock::now() - frame_start).count();
+        total_work_us += work;
+        if (work > max_work_us) max_work_us = work;
+        if (work > period.count()) ++late_frames;
+        if (frame % 30 == 0) {
+            __android_log_print(ANDROID_LOG_INFO, kTag,
+                "STABILITY GPU frame=%u/%u ring_wraps=%u late=%u avg_work_ms=%.2f",
+                frame, kStressFrames, ring_wraps - start_wraps, late_frames,
+                double(total_work_us) / frame / 1000.0);
+        }
+        std::this_thread::sleep_until(frame_start + period);
+    }
+    const auto elapsed = std::chrono::duration<double>(Clock::now() - start).count();
+    const u32 refreshes = sink.xenos_refresh_count.load(std::memory_order_acquire) - start_refresh;
+    const u32 checkpoints = sink.xenos_present_checkpoints.load(std::memory_order_acquire) - start_present;
+    Require(refreshes == kStressFrames, "continuous rendering refresh count mismatch");
+    Require(ring_wraps - start_wraps >= 2, "continuous rendering did not exercise ring wrap");
+    Require(checkpoints > 0, "no repeated successful host guest-image presents");
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+        "PASS STABILITY GPU frames=%u refreshes=%u ring_wraps=%u present_checkpoints=%u "
+        "elapsed_s=%.2f guest_refresh_hz=%.2f late=%u max_work_ms=%.2f",
+        kStressFrames, refreshes, ring_wraps - start_wraps, checkpoints,
+        elapsed, kStressFrames / elapsed, late_frames, double(max_work_us) / 1000.0);
+    std::this_thread::sleep_for(1s);
 }
 } // namespace
 
 void RunIntegratedTitleGpuProbe(PPCContext& ctx, rex::u8* base,
-                                rex::kernel::TitleRuntime& runtime) {
+                                rex::kernel::TitleRuntime& runtime,
+                                const std::function<void(rex::u32)>& tick) {
     auto* sink = g_live_sink.load(std::memory_order_acquire);
     Require(sink != nullptr, "integrated GPU log sink");
-    CheckXenosRing(ctx, base, rex::kernel::GetAddressSpace(runtime), *sink);
+    CheckXenosRing(ctx, base, rex::kernel::GetAddressSpace(runtime), *sink, tick);
 }
 
 void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Window* window,
@@ -962,5 +1087,5 @@ void RunGuestProbe(SDL_Window* window) {
     g_live_sink.store(nullptr, std::memory_order_release);
     Require(sink.audio_device_opened.load(std::memory_order_acquire), "SDL audio device open not observed");
     Require(sink.hid_initialized.load(std::memory_order_acquire), "SDL HID initialization not observed");
-    GuestLog("ALL PASS integrated original synthetic title GPU, audio and input");
+    GuestLog("ALL PASS synthetic runtime stability: GPU, audio and input");
 }

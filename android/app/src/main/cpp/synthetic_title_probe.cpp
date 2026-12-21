@@ -6,6 +6,7 @@
 #include <cmath>
 #include <thread>
 #include <initializer_list>
+#include <functional>
 #include <rex/apu/audio_system.h>
 #include <rex/kernel/heap.h>
 #include <rex/xam/input.h>
@@ -34,7 +35,8 @@
 #include "pe/pe_image.h"
 
 void RunIntegratedTitleGpuProbe(PPCContext& ctx, rex::u8* base,
-                                rex::kernel::TitleRuntime& runtime);
+                                rex::kernel::TitleRuntime& runtime,
+                                const std::function<void(rex::u32)>& tick);
 
 namespace {
 using namespace rex;
@@ -85,8 +87,8 @@ REX_FUNC(SyntheticAudioCallback) {
             std::this_thread::sleep_for(1ms);
         if (g_audio_stop.load()) return;
         Check(handle!=0,"APU callback without render client handle");
-        // A short original tone, followed by silence; no external sound data.
-        const u32 frame=g_audio_frame.load()+(g_audio_count.load()>=16?kFrameBytes:0);
+        // An original quiet periodic tone, about 85 ms every second.
+        const u32 frame=g_audio_frame.load()+(g_audio_count.load()%188>=16?kFrameBytes:0);
         Check(CallLive(ctx,base,ExportModule::kXboxkrnl,"XAudioSubmitRenderDriverFrame",
                        {handle,frame})==0,"APU render frame submit");
         ++g_audio_count;
@@ -196,6 +198,66 @@ void CheckLiveInput(PPCContext& ctx,u8* base) {
     g_pad_request.store(2); poll(false);
     Log("PASS live SDL gamepad neutral/press/release through XamInputGetState");
 }
+// The guest polls a virtual controller between GPU frames while its APU
+// callback continues independently on the SDK audio worker.
+void RunRuntimeStability(PPCContext& ctx, u8* base, TitleRuntime& runtime) {
+    using Clock=std::chrono::steady_clock;
+    auto* audio=AppInterfaces::Get<rex::apu::IAudioSystem>();
+    Check(audio!=nullptr,"stability audio system");
+    Clock::time_point started{};
+    u32 baseline=0, previous=0, transitions=0, requested=0;
+    u64 underruns=0;
+    bool expected_down=false, acknowledged=true;
+    const u32 ptr=ctx.r1.u32-0x100;
+    auto tick=[&](u32 frame) {
+        Check(!g_audio_failed.load() && !g_pad_failed.load(),"stability audio/input callback failure");
+        if(frame==0) {
+            started=Clock::now();
+            baseline=previous=g_audio_count.load();
+            underruns=audio->GetStats().underruns;
+        } else {
+            std::memset(base+ptr,0,sizeof(rex::xam::X_INPUT_STATE));
+            Check(CallLive(ctx,base,ExportModule::kXAM,"XamInputGetState",
+                           {0,rex::xam::kXInputFlagGamepad,ptr})==0,
+                  "stability virtual gamepad disconnected");
+            const auto* state=reinterpret_cast<const rex::xam::X_INPUT_STATE*>(base+ptr);
+            const bool down=(static_cast<u16>(state->gamepad.buttons)&rex::xam::kXInputGamepadA)!=0;
+            if(!acknowledged && down==expected_down) {
+                acknowledged=true; ++transitions;
+            }
+        }
+        if(frame%15==0 && frame<180) {
+            Check(acknowledged,"stability virtual gamepad transition missed");
+            expected_down=!expected_down;
+            acknowledged=false;
+            ++requested;
+            g_pad_request.store(expected_down?1:2);
+        }
+        if(frame && frame%30==0) {
+            const u32 current=g_audio_count.load();
+            const auto stats=audio->GetStats();
+            Check(current>previous && stats.open_streams>0,"stability APU callbacks stalled");
+            previous=current;
+            __android_log_print(ANDROID_LOG_INFO,"GHWOR",
+                "STABILITY APU/HID frame=%u callbacks=%u underruns=%llu input=%u/%u",
+                frame,current-baseline,
+                static_cast<unsigned long long>(stats.underruns-underruns),transitions,requested);
+        }
+        if(frame==180) {
+            const double elapsed=std::chrono::duration<double>(Clock::now()-started).count();
+            const u32 callbacks=g_audio_count.load()-baseline;
+            Check(acknowledged && transitions==12 && requested==12,
+                  "stability input transition count");
+            // Liveness threshold, not a promise of exact audio timing.
+            Check(elapsed>0 && callbacks/elapsed>=50.0,"stability audio callback rate too low");
+            __android_log_print(ANDROID_LOG_INFO,"GHWOR",
+                "PASS STABILITY APU/HID callbacks=%u callbacks_hz=%.1f input_transitions=%u "
+                "underruns=%llu",callbacks,callbacks/elapsed,transitions,
+                static_cast<unsigned long long>(audio->GetStats().underruns-underruns));
+        }
+    };
+    RunIntegratedTitleGpuProbe(ctx,base,runtime,tick);
+}
 void BE32(std::vector<u8>& b, size_t at, u32 v) {
     Check(at <= b.size() && b.size()-at >= 4, "fixture BE32 bounds");
     for (size_t i=0; i<4; ++i) b[at+i] = static_cast<u8>(v >> (24-i*8));
@@ -302,7 +364,7 @@ REX_FUNC(SyntheticEntry) {
         Log("PASS synthetic entry, XEX import slots, kernel clock and XAM title ID");
         StartLiveAudio(ctx,base,*runtime);
         CheckLiveInput(ctx,base);
-        RunIntegratedTitleGpuProbe(ctx,base,*runtime);
+        RunRuntimeStability(ctx,base,*runtime);
         FinishLiveAudio(ctx,base);
         g_passed.store(true,std::memory_order_release); ctx.r3.u64=0;
     } catch (const std::exception& e) {
@@ -368,7 +430,7 @@ void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Windo
         };
         resize();
         CheckResult(runtime.Launch(),"TitleRuntime::Launch synthetic title");
-        const auto deadline=std::chrono::steady_clock::now()+150s;
+        const auto deadline=std::chrono::steady_clock::now()+240s;
         while (reason.load(std::memory_order_acquire)==-1 &&
                std::chrono::steady_clock::now()<deadline) {
             pad.Pump();
@@ -377,7 +439,7 @@ void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Windo
             SDL_Delay(5);
         }
         Check(reason.load(std::memory_order_acquire)==static_cast<int>(TitleExitReason::kNormalExit),
-              "synthetic normal exit callback (150 second deadline)");
+              "synthetic normal exit callback (240 second deadline)");
         Check(g_passed.load(std::memory_order_acquire) && g_calls.load()==1,"synthetic entry body failed");
         Log("PASS integrated TitleRuntime::Launch and normal exit callback");
         runtime.Unload();
