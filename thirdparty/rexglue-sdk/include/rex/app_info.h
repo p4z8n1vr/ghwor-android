@@ -14,6 +14,7 @@
 
 #include <rex/driver.h>
 #include <rex/module.h>
+#include <rex/platform/native_window.h>
 
 namespace rex {
 
@@ -29,6 +30,11 @@ REX_DECLARE_INTERFACE(IAppInfo, 1)
   virtual const AppSysRequirements& GetRequirements() const = 0;
 
   virtual std::string_view GetAppName() const = 0;
+};
+
+// Optional host-owned surface; the host must keep it alive through graphics shutdown.
+REX_DECLARE_INTERFACE(IAppNativeWindow, 1)
+  virtual NativeWindow GetAppNativeWindow() const = 0;
 };
 
 }  // namespace rex

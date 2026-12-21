@@ -82,7 +82,14 @@ Result<void> GraphicsModule::Init() {
                            "the xenos family",
                            driver_name));
   }
-  if (auto window = ui->GetNativeWindow()) {
+  auto window = ui->GetNativeWindow();
+  if (!window) {
+    if (auto* host = factory_->Get<IAppNativeWindow>()) {
+      auto native = host->GetAppNativeWindow();
+      if (native.type != NativeWindow::Type::kNone && native.window) window = native;
+    }
+  }
+  if (window) {
     if (auto surface = driver->SetSurface(*window); !surface) {
       driver_->Shutdown();
       driver_.reset();

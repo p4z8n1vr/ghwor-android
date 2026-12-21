@@ -15,7 +15,9 @@
 #include <rex/xenos/register.h>
 #include <rex/xenos/ucode.h>
 #include <rex/settings_registry.h>
-#include "fake_title_context.h"
+#include <rex/ppc/mmio.h>
+#include "gpu/graphics_control.h"
+#include "ui/ui_control.h"
 
 #include <rex/init.h>
 #include <rex/filesystem/file_system_factory.h>
@@ -71,7 +73,13 @@ struct LogcatSink final : rex::log::ILogSink {
     std::atomic_bool xenos_background_completed{false};
     std::atomic_bool xenos_guest_refreshed{false};
     std::atomic_bool xenos_guest_presented{false};
+    std::atomic_bool audio_device_opened{false};
+    std::atomic_bool hid_initialized{false};
     void Write(const rex::log::Message& m) override {
+        if (m.text.find("Playing on ") != std::string_view::npos)
+            audio_device_opened.store(true, std::memory_order_release);
+        if (m.text.find("SDL input driver initialized") != std::string_view::npos)
+            hid_initialized.store(true, std::memory_order_release);
         if (m.text.find("Android Xenos Vulkan: vkQueuePresentKHR succeeded") !=
             std::string_view::npos) {
             xenos_presented.store(true, std::memory_order_relaxed);
@@ -98,6 +106,8 @@ struct LogcatSink final : rex::log::ILogSink {
     }
     void Flush() override {}
 };
+
+std::atomic<LogcatSink*> g_live_sink{nullptr};
 
 struct ShutdownGuard {
     ~ShutdownGuard() { rex::Shutdown(); }
@@ -195,9 +205,21 @@ void CheckGuestMemoryAndDispatch(rex::kernel::GuestAddressSpace& memory) {
     memory.SystemHeapFree(allocation);
 }
 
-class ProbeAppInfo final : public rex::IModule, public rex::IAppInfo {
+class ProbeAppInfo final : public rex::IModule, public rex::IAppInfo,
+                           public rex::IAppNativeWindow {
 public:
-    REX_MODULE_SERVES(rex::IAppInfo)
+    explicit ProbeAppInfo(SDL_Window* window) {
+        auto* native = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+        Require(native != nullptr, "SDL Android native window unavailable");
+        ANativeWindow_acquire(native);
+        surface_.type = rex::NativeWindow::Type::kAndroid;
+        surface_.window = native;
+        surface_.sdl = window;
+    }
+    ~ProbeAppInfo() override { ANativeWindow_release(static_cast<ANativeWindow*>(surface_.window)); }
+    rex::NativeWindow GetAppNativeWindow() const override { return surface_; }
+    REX_MODULE_SERVES(rex::IAppInfo, rex::IAppNativeWindow)
     std::string_view GetName() const override { return "android-runtime-probe"; }
     std::string_view GetAppName() const override { return "Runtime probe"; }
     const rex::AppSysRequirements& GetRequirements() const override { return requirements_; }
@@ -206,10 +228,12 @@ public:
     rex::Result<void> Init() override { return {}; }
     void Shutdown() override {}
     rex::IInterface* QueryInterface(std::string_view name, rex::u32 version) override {
-        return rex::FindModuleInterface<rex::IAppInfo>(*this, name, version);
+        return rex::FindModuleInterface<rex::IAppInfo, rex::IAppNativeWindow>(*this, name, version);
     }
 private:
-    rex::AppSysRequirements requirements_{};
+    rex::NativeWindow surface_{};
+    rex::AppSysRequirements requirements_{.graphics_family=rex::GraphicsFamily::kXenos,
+                                           .audio=true, .input=true, .ui=false};
 };
 
 
@@ -413,39 +437,20 @@ void CheckKernelProbe() {
     }
 }
 
-struct ActiveDriver {
-    std::unique_ptr<rex::IDriver> driver;
-    ~ActiveDriver() { if (driver) driver->Shutdown(); }
-};
-
-// Reuse the SDK's synthetic title fixture, not a guest executable.
-struct AttachedTitleGuard {
-    rex::gpu::IXenosGraphicsDriver& graphics;
-    ~AttachedTitleGuard() { graphics.DetachTitle(); }
-};
-
-struct PhysicalAllocationGuard {
-    rex::kernel::GuestAddressSpace& memory;
-    rex::u32 allocation;
-    ~PhysicalAllocationGuard() { memory.SystemHeapFree(allocation); }
-};
-
-void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
-                    rex::kernel::GuestAddressSpace& memory, LogcatSink& sink,
-                    SDL_Window* window) {
+// Execute the existing original geometry probe from the live synthetic guest.
+void CheckXenosRing(PPCContext& guest_ctx, rex::u8* guest_base,
+                    rex::kernel::GuestAddressSpace& memory, LogcatSink& sink) {
     using namespace rex;
     GuestLog("START Xenos Vulkan command processor synthetic ring");
     const u32 allocation = memory.SystemHeapAlloc(0x2000, 0x1000,
                                                    kernel::kSystemHeapPhysical);
     Require(allocation != 0, "Xenos ring physical allocation");
-    PhysicalAllocationGuard allocation_guard{memory, allocation};
     // One independently allocated, page-aligned 128x128 RGBA8 tiled surface.
     constexpr u32 kSide = 128;
     constexpr u32 kFrameBytes = kSide * kSide * 4;
     const u32 framebuffer = memory.SystemHeapAlloc(kFrameBytes, 0x1000,
                                                     kernel::kSystemHeapPhysical);
     Require(framebuffer != 0, "resolve framebuffer allocation");
-    PhysicalAllocationGuard framebuffer_guard{memory, framebuffer};
     const u32 frame_physical = memory.GetPhysicalAddress(framebuffer);
     Require((frame_physical & 0xfff) == 0, "resolve framebuffer alignment");
     auto* frame_bytes = memory.TranslatePhysical<u8*>(frame_physical);
@@ -465,21 +470,13 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
         put(target + offset, 0);
     }
 
-    rex::test::FakeTitleContext title(memory);
-    // Even a partially failed attachment must be cleaned up before title or
-    // memory is destroyed.
-    AttachedTitleGuard attached{graphics};
-    // The original test pattern is square; retain its aspect ratio when
-    // the Vulkan presenter scales it to the Android window.
-    TitleInfo title_info{};
-    title_info.video_mode.width = kSide;
-    title_info.video_mode.height = kSide;
-    RequireResult(graphics.AttachTitle(title_info, title, title, title),
-                  "Xenos Vulkan AttachTitle / command processor initialization");
-    GuestLog("PASS Xenos Vulkan command processor initialized");
-
-    graphics.InitializeRingBuffer(ring, 9); // 512 quadwords = 4096 bytes.
-    graphics.EnableReadPointerWriteBack(writeback, 6);
+    // The title owns these allocations until its GPU is detached on Unload.
+    CallKernelProbeExport(guest_ctx, guest_base, "VdInitializeRingBuffer", {ring, 9});
+    CallKernelProbeExport(guest_ctx, guest_base, "VdEnableRingBufferRPtrWriteBack", {writeback, 6});
+    auto write_reg = [](u32 index, u32 value) {
+        ppc::MMIOStore32(ppc::MMIOBlockBase(ppc::MMIOBlock::kGPU) + index * 4, value);
+    };
+    GuestLog("PASS live title kernel GPU ring setup and PPC MMIO route");
     constexpr u32 swap = std::to_underlying(xenos::Endian::k8in32);
     u32 wptr = 0;
     auto submit = [&](u32 destination, u32 value, u32 fence) {
@@ -496,10 +493,9 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
         for (u32 word : packets) {
             put(ring + 4 * wptr++, word);
         }
-        graphics.WriteRegister(std::to_underlying(xenos::Register::CP_RB_WPTR), wptr);
+        write_reg(std::to_underlying(xenos::Register::CP_RB_WPTR), wptr);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (get(writeback) != wptr && std::chrono::steady_clock::now() < deadline) {
-            SDL_PumpEvents();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         __android_log_print(ANDROID_LOG_INFO, kTag,
@@ -678,10 +674,9 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     emit(0);
     emit(completion | swap);
     emit(0x7E570003u);
-    graphics.WriteRegister(std::to_underlying(R::CP_RB_WPTR), wptr);
+    write_reg(std::to_underlying(R::CP_RB_WPTR), wptr);
     const auto draw_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (get(writeback) != wptr && std::chrono::steady_clock::now() < draw_deadline) {
-        SDL_PumpEvents();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     __android_log_print(ANDROID_LOG_INFO, kTag,
@@ -727,10 +722,9 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     emit(0);
     emit(resolve_fence | swap);
     emit(0x7E570004u);
-    graphics.WriteRegister(std::to_underlying(R::CP_RB_WPTR), wptr);
+    write_reg(std::to_underlying(R::CP_RB_WPTR), wptr);
     const auto resolve_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (get(writeback) != wptr && std::chrono::steady_clock::now() < resolve_deadline) {
-        SDL_PumpEvents();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     __android_log_print(ANDROID_LOG_INFO, kTag,
@@ -850,11 +844,10 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     emit(0);
     emit(swap_fence | swap);
     emit(0x7E570005u);
-    graphics.WriteRegister(std::to_underlying(R::CP_RB_WPTR), wptr);
+    write_reg(std::to_underlying(R::CP_RB_WPTR), wptr);
 
     const auto swap_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     while (get(writeback) != wptr && std::chrono::steady_clock::now() < swap_deadline) {
-        SDL_PumpEvents();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     __android_log_print(ANDROID_LOG_INFO, kTag,
@@ -867,176 +860,66 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
             "PM4_XE_SWAP failed to refresh guest output");
     GuestLog("PASS Xenos PM4_XE_SWAP refreshed resolved 128x128 framebuffer");
 
-    // The Xenos presentation host has no SDL RequestPaint callback, so the SDL
-    // main thread explicitly calls its normal Begin/EndPresent path.
-    int last_width = 0, last_height = 0;
-    SDL_GetWindowSizeInPixels(window, &last_width, &last_height);
-    auto present = [&] {
-        int width = 0, height = 0;
-        if (SDL_GetWindowSizeInPixels(window, &width, &height) &&
-            width > 0 && height > 0) {
-            if (last_width != width || last_height != height) {
-                last_width = width;
-                last_height = height;
-                graphics.ResizeSurface(static_cast<u32>(width), static_cast<u32>(height));
-            }
-            if (graphics.BeginPresent()) graphics.EndPresent();
-        }
-    };
     const auto present_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     while (!sink.xenos_guest_presented.load(std::memory_order_acquire) &&
            std::chrono::steady_clock::now() < present_deadline) {
-        SDL_PumpEvents();
-        present();
-        SDL_Delay(16);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    // A successful blank-window present from the earlier test cannot satisfy
-    // this condition: the presenter must have recorded a guest-image draw.
     Require(sink.xenos_guest_presented.load(std::memory_order_acquire),
-            "Xenos swap did not present the guest image");
-    GuestLog("PASS Xenos resolved framebuffer presented through Android Vulkan swapchain");
-    GuestLog("Visible synthetic frame: touch or press a key to finish, or wait 30 seconds");
-
-    // Hold live Vulkan resources while the user observes the guest frame.
-    // Drain pre-existing input rather than ending the hold on the launch tap.
-    SDL_Event event;
-    bool done = false;
-    while (SDL_PollEvent(&event)) {
-        if (event.type == SDL_EVENT_QUIT || event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
-            done = true;
-    }
-    const auto hold_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!done && std::chrono::steady_clock::now() < hold_deadline) {
-        while (SDL_PollEvent(&event)) {
-            switch (event.type) {
-                case SDL_EVENT_QUIT:
-                case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
-                case SDL_EVENT_FINGER_DOWN:
-                case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                case SDL_EVENT_KEY_DOWN:
-                    done = true;
-                    break;
-                default:
-                    break;
-            }
-        }
-        if (!done) {
-            present();
-            SDL_Delay(33);
-        }
-    }
-}
-
-void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink,
-                     rex::kernel::GuestAddressSpace& memory) {
-    GuestLog("START Xenos Vulkan driver probe");
-    sink.xenos_presented.store(false, std::memory_order_relaxed);
-    Require(window != nullptr, "missing SDL window for Xenos");
-    Require(rex::AppInterfaces::Get<rex::gpu::IGraphicsSystem>() != nullptr,
-            "graphics system unavailable");
-    auto* module = rex::AppInterfaces::Get<rex::IDriverModule>();
-    auto* context = rex::AppInterfaces::Get<rex::IDriverContext>();
-    Require(module != nullptr && context != nullptr, "Xenos provider / driver context missing");
-    const rex::DriverRegistration* selected = nullptr;
-    for (const auto& reg : module->GetDrivers()) {
-        if (reg.type == rex::DriverType::kGraphics && reg.family == rex::GraphicsFamily::kXenos &&
-            reg.name == "vulkan") {
-            selected = &reg;
-            break;
-        }
-    }
-    Require(selected != nullptr, "Xenos Vulkan driver registration missing");
-    GuestLog("PASS Xenos Vulkan module registration");
-
-    auto* native = static_cast<ANativeWindow*>(SDL_GetPointerProperty(
-        SDL_GetWindowProperties(window), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
-    Require(native != nullptr, "SDL Android native window unavailable");
-    ANativeWindow_acquire(native);
-    // Kept alive until after driver shutdown. SDL still owns the original reference.
-    std::unique_ptr<ANativeWindow, decltype(&ANativeWindow_release)> keep_window(
-        native, &ANativeWindow_release);
-
-    ActiveDriver active{selected->create()};
-    Require(active.driver != nullptr, "Xenos Vulkan driver creation");
-    RequireResult(active.driver->Initialize(*context), "Xenos Vulkan Initialize");
-    auto* graphics = static_cast<rex::gpu::IGraphicsDriver*>(active.driver.get());
-    Require(graphics->AsXenos() != nullptr, "selected driver is not Xenos");
-    GuestLog("PASS Xenos Vulkan driver Initialize");
-    // Only this smoke test opts in to synchronous draws. Avoid placeholder
-    // pipelines and clear substitution so a PASS demands a real draw.
-    auto& settings = context->GetSettingsRegistry();
-    RequireResult(settings.SetText(rex::SettingLayer::kTitle,
-        "gpu.xenos.async_shader_compilation", "false"), "disable async shader compilation");
-    RequireResult(settings.SetText(rex::SettingLayer::kTitle,
-        "gpu.xenos.render_target_draw_clears", "false"), "disable clear substitution");
-    RequireResult(settings.SetText(rex::SettingLayer::kTitle,
-        "gpu.vulkan.diagnostic_sync_draw", "true"), "enable synchronized draw diagnostic");
-    // Explicitly test the synchronous, non-delayed readback path.
-    RequireResult(settings.SetText(rex::SettingLayer::kTitle,
-        "gpu.xenos.readback_resolve", "full"), "enable full resolve readback");
-    RequireResult(settings.SetText(rex::SettingLayer::kTitle,
-        "gpu.xenos.direct_host_resolve", "false"), "exercise EDRAM dump/resolve path");
-
-    rex::NativeWindow surface{};
-    surface.type = rex::NativeWindow::Type::kAndroid;
-    surface.window = native;
-    surface.sdl = window;
-    GuestLog("START Xenos Vulkan SetSurface (instance/device/provider/presenter)");
-    RequireResult(graphics->SetSurface(surface), "Xenos Vulkan SetSurface");
-    GuestLog("PASS Xenos Vulkan provider and presenter creation");
-
-    int width = 0, height = 0;
-    Require(SDL_GetWindowSizeInPixels(window, &width, &height) && width > 0 && height > 0,
-            "Xenos Vulkan window size");
-    graphics->ResizeSurface(static_cast<rex::u32>(width), static_cast<rex::u32>(height));
-
-    // BeginPresent alone only proves the host attached. The presenter must log
-    // a successful vkQueuePresentKHR before this test will report PASS.
-    for (int i = 0; i < 3 && !sink.xenos_presented.load(std::memory_order_relaxed); ++i) {
-        SDL_PumpEvents();
-        if (graphics->BeginPresent()) {
-            graphics->EndPresent();
-        }
-        SDL_Delay(16);
-    }
-    Require(sink.xenos_presented.load(std::memory_order_relaxed),
-            "Xenos Vulkan: no successful vkQueuePresentKHR observed");
-    GuestLog("PASS Xenos Vulkan swapchain presentation");
-    CheckXenosRing(*graphics->AsXenos(), memory, sink, window);
+            "live title swap did not present guest image");
+    GuestLog("PASS live title guest framebuffer presented by SDK graphics system");
+    std::this_thread::sleep_for(std::chrono::seconds(1));
 }
 } // namespace
 
-void RunSyntheticTitleProbe(const std::filesystem::path& private_root);
+void RunIntegratedTitleGpuProbe(PPCContext& ctx, rex::u8* base,
+                                rex::kernel::TitleRuntime& runtime) {
+    auto* sink = g_live_sink.load(std::memory_order_acquire);
+    Require(sink != nullptr, "integrated GPU log sink");
+    CheckXenosRing(ctx, base, rex::kernel::GetAddressSpace(runtime), *sink);
+}
+
+void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Window* window,
+                            rex::ui::IUIControl& ui, rex::gpu::IGraphicsControl& graphics);
 
 void RunGuestProbe(SDL_Window* window) {
     GuestLog("START ReXGlue guest probe");
-    ProbeAppInfo app_info;
-    ShutdownGuard shutdown;
+    ProbeAppInfo app_info(window);
     LogcatSink sink;
     auto sink_guard = rex::GetLogger().AddSink(sink);
+    ShutdownGuard shutdown;
     rex::Config config;
     config.code_modules = {&app_info};
-    // Follow the SDK's normal module order, while keeping the standalone
-    // Vulkan smoke-test surface (no second SDL window or driver required).
+    // The SDK creates and owns the live drivers. The host supplies one SDL surface.
     config.modules = {"rexfilesystem", "rexhid", "rexapu", "rexui", "rexgpu",
-                      "rexxam", "rexxbdm", "rexkernel", "rexgpu-xenos-vulkan"};
+                      "rexxam", "rexxbdm", "rexkernel"};
     std::unique_ptr<char, decltype(&SDL_free)> pref(SDL_GetPrefPath("ReXGlue", "RuntimeProbe"),
                                                    &SDL_free);
     Require(pref != nullptr, "SDL private probe directory");
     const auto root = std::filesystem::path(pref.get()) / "kernel-probe";
     std::filesystem::create_directories(root / "user");
     std::filesystem::create_directories(root / "cache");
+    rex::ui::IUIControl* ui_control = nullptr;
+    rex::gpu::IGraphicsControl* graphics_control = nullptr;
     config.select_plugins = [&](rex::IInterfaceFactory& factory,
                                 rex::IInterfaceFactory& private_factory)
         -> rex::Result<std::vector<std::string>> {
         auto* kernel = private_factory.Get<rex::kernel::IKernelControl>();
         auto* settings = factory.Get<rex::ISettingsRegistry>();
-        if (!kernel || !settings) {
+        ui_control = private_factory.Get<rex::ui::IUIControl>();
+        graphics_control = private_factory.Get<rex::gpu::IGraphicsControl>();
+        if (!kernel || !settings || !ui_control || !graphics_control) {
             return rex::Err<std::vector<std::string>>(rex::ErrorCategory::kModule,
                                                      "missing kernel/settings controls");
         }
         kernel->SetControls(private_factory);
+        graphics_control->SetUIPump([ui = ui_control](auto timeout) {
+            return ui->ServePosts(timeout);
+        });
         const std::pair<std::string_view, std::string> values[] = {
+            {"gpu.driver", "vulkan"}, {"apu.driver", "sdl3"},
+            {"apu.mute_unfocused", "false"}, {"hid.drivers", "sdl3"},
+            {"hid.shared_pads", "true"}, {"hid.background_input", "true"},
             {"title.entry", ""}, {"title.game_root", ""}, {"title.imports", ""},
             {"kernel.headless", "true"}, {"app.user_root", (root / "user").string()},
             {"app.cache_root", (root / "cache").string()},
@@ -1046,18 +929,38 @@ void RunGuestProbe(SDL_Window* window) {
             auto set = settings->SetText(rex::SettingLayer::kTitle, name, value);
             if (!set) return std::unexpected(set.error());
         }
-        return std::vector<std::string>{};
+        return std::vector<std::string>{"rexgpu-xenos-vulkan", "rexapu-sdl3", "rexhid-sdl3"};
     };
     RequireResult(rex::Init(config), "ReXGlue Init with kernel services");
-    GuestLog("PASS SDK module loader (filesystem, graphics, Xenos Vulkan, kernel, XAM)");
+    auto* gfx = rex::AppInterfaces::Get<rex::gpu::IGraphicsSystem>();
+    Require(gfx && gfx->HasDriver(), "live graphics driver unavailable");
+    auto* settings = rex::AppInterfaces::Get<rex::ISettingsRegistry>();
+    Require(settings != nullptr, "integrated settings registry");
+    const std::pair<std::string_view, std::string> diagnostic[] = {
+        {"gpu.xenos.async_shader_compilation", "false"},
+        {"gpu.xenos.render_target_draw_clears", "false"},
+        {"gpu.vulkan.diagnostic_sync_draw", "true"},
+        {"gpu.xenos.readback_resolve", "full"},
+        {"gpu.xenos.direct_host_resolve", "false"},
+    };
+    for (const auto& [name, value] : diagnostic)
+        RequireResult(settings->SetText(rex::SettingLayer::kTitle, name, value), "integrated GPU settings");
+    GuestLog("PASS SDK live graphics, audio and input drivers initialized");
     CheckVfs();
     {
         rex::kernel::GuestAddressSpace memory;
         CheckGuestMemoryAndDispatch(memory);
-        CheckXenosVulkan(window, sink, memory);
     }
-    // The standalone GPU probe releases its guest address space first.
     CheckKernelProbe();
-    RunSyntheticTitleProbe(root);
-    GuestLog("ALL PASS ReXGlue Xenos swap, synthetic kernel and title launch probe");
+    g_live_sink.store(&sink, std::memory_order_release);
+    try {
+        RunSyntheticTitleProbe(root, window, *ui_control, *graphics_control);
+    } catch (...) {
+        g_live_sink.store(nullptr, std::memory_order_release);
+        throw;
+    }
+    g_live_sink.store(nullptr, std::memory_order_release);
+    Require(sink.audio_device_opened.load(std::memory_order_acquire), "SDL audio device open not observed");
+    Require(sink.hid_initialized.load(std::memory_order_acquire), "SDL HID initialization not observed");
+    GuestLog("ALL PASS integrated original synthetic title GPU, audio and input");
 }

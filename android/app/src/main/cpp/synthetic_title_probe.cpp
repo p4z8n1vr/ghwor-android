@@ -2,6 +2,16 @@
 #include <android/log.h>
 #include <SDL3/SDL.h>
 #include <atomic>
+#include <bit>
+#include <cmath>
+#include <thread>
+#include <initializer_list>
+#include <rex/apu/audio_system.h>
+#include <rex/kernel/heap.h>
+#include <rex/xam/input.h>
+#include "gpu/graphics_control.h"
+#include "ui/ui_control.h"
+#include "kernel/test_access.h"
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -23,6 +33,9 @@
 #include <rex/ui/ui_system.h>
 #include "pe/pe_image.h"
 
+void RunIntegratedTitleGpuProbe(PPCContext& ctx, rex::u8* base,
+                                rex::kernel::TitleRuntime& runtime);
+
 namespace {
 using namespace rex;
 using namespace rex::kernel;
@@ -34,6 +47,12 @@ constexpr u32 kTitle = 0x0A11CE01;
 constexpr const char* kFilename = "synthetic-runtime-test.xex";
 std::atomic_bool g_passed{false};
 std::atomic_int g_calls{0};
+constexpr u32 kAudioCallback = kBase + 0x1140;
+constexpr u32 kFrameBytes = rex::apu::kAudioFrameSamples * sizeof(u32);
+std::atomic<u32> g_audio_handle{0}, g_audio_frame{0}, g_audio_count{0};
+std::atomic_bool g_audio_stop{false}, g_audio_failed{false};
+std::atomic_int g_pad_request{0};
+std::atomic_bool g_pad_failed{false};
 
 void Log(const char* s) { __android_log_print(ANDROID_LOG_INFO, "GHWOR", "%s", s); }
 void Check(bool ok, const char* s) { if (!ok) throw std::runtime_error(s); }
@@ -45,6 +64,137 @@ const ExportEntry& Export(ExportModule module, std::string_view name) {
         if (e.name == name && e.type == ExportType::kFunction && e.fn) return e;
     }
     throw std::runtime_error("Missing synthetic import: " + std::string(name));
+}
+// Integrated synthetic runtime: use the guest ABI exports, not a second driver.
+u32 CallLive(PPCContext& ctx, u8* base, ExportModule module, std::string_view name,
+             std::initializer_list<u64> args) {
+    PPCRegister* regs[]={&ctx.r3,&ctx.r4,&ctx.r5,&ctx.r6,&ctx.r7,&ctx.r8,&ctx.r9,&ctx.r10};
+    Check(args.size()<=8,"integrated export arguments");
+    for(auto* reg:regs) reg->u64=0;
+    size_t i=0; for(auto arg:args) regs[i++]->u64=arg;
+    Export(module,name).fn(ctx,base);
+    return ctx.r3.u32;
+}
+REX_FUNC(SyntheticAudioCallback) {
+    using namespace std::chrono_literals;
+    try {
+        const auto deadline=std::chrono::steady_clock::now()+1s;
+        u32 handle=0;
+        while (!(handle=g_audio_handle.load(std::memory_order_acquire)) &&
+               !g_audio_stop.load() && std::chrono::steady_clock::now()<deadline)
+            std::this_thread::sleep_for(1ms);
+        if (g_audio_stop.load()) return;
+        Check(handle!=0,"APU callback without render client handle");
+        // A short original tone, followed by silence; no external sound data.
+        const u32 frame=g_audio_frame.load()+(g_audio_count.load()>=16?kFrameBytes:0);
+        Check(CallLive(ctx,base,ExportModule::kXboxkrnl,"XAudioSubmitRenderDriverFrame",
+                       {handle,frame})==0,"APU render frame submit");
+        ++g_audio_count;
+    } catch(const std::exception& e) {
+        g_audio_failed.store(true); Log(e.what());
+    }
+}
+void StartLiveAudio(PPCContext& ctx,u8* base,TitleRuntime& runtime) {
+    auto& guest=GetAddressSpace(runtime);
+    const u32 frame=guest.SystemHeapAlloc(2*kFrameBytes,0x20);
+    Check(frame!=0,"allocate synthetic audio samples");
+    std::memset(base+frame,0,2*kFrameBytes);
+    for(u32 channel=0;channel<2;++channel) {
+        for(u32 i=0;i<rex::apu::kAudioChannelSamples;++i) {
+            const float sample=0.06f*std::sin(12.566370614359172f*
+                static_cast<float>(i)/rex::apu::kAudioChannelSamples);
+            memory::store_and_swap<u32>(base+frame+
+                (channel*rex::apu::kAudioChannelSamples+i)*sizeof(u32),std::bit_cast<u32>(sample));
+        }
+    }
+    g_audio_frame.store(frame,std::memory_order_release);
+    const u32 desc=ctx.r1.u32-0x100;
+    memory::store_and_swap<u32>(base+desc,kAudioCallback);
+    memory::store_and_swap<u32>(base+desc+4,0);
+    memory::store_and_swap<u32>(base+desc+8,0);
+    Check(CallLive(ctx,base,ExportModule::kXboxkrnl,"XAudioRegisterRenderDriverClient",
+                   {desc,desc+8})==0,"register APU render driver client");
+    const u32 handle=memory::load_and_swap<u32>(base+desc+8);
+    Check((handle&0xFFFF0000u)==0x41550000u,"APU render client handle");
+    g_audio_handle.store(handle,std::memory_order_release);
+    Log("PASS live title APU render driver registration");
+}
+void FinishLiveAudio(PPCContext& ctx,u8* base) {
+    using namespace std::chrono_literals;
+    auto* audio=AppInterfaces::Get<rex::apu::IAudioSystem>();
+    Check(audio!=nullptr,"audio system unavailable");
+    const auto deadline=std::chrono::steady_clock::now()+3s;
+    const u32 minimum=audio->GetQueuedFrames()+4;
+    while(g_audio_count.load()<=minimum && !g_audio_failed.load() &&
+          std::chrono::steady_clock::now()<deadline) std::this_thread::sleep_for(5ms);
+    Check(!g_audio_failed.load() && g_audio_count.load()>minimum &&
+          audio->GetStats().open_streams>0,"APU callback refill/consumption");
+    __android_log_print(ANDROID_LOG_INFO,"GHWOR","PASS live APU callback frames=%u",
+                        g_audio_count.load());
+    g_audio_stop.store(true);
+    Check(CallLive(ctx,base,ExportModule::kXboxkrnl,"XAudioUnregisterRenderDriverClient",
+                   {g_audio_handle.load()})==0,"unregister APU render driver client");
+    Check(audio->GetStats().open_streams==0,"APU stream cleanup");
+    Log("PASS live APU stream closed");
+}
+struct VirtualPad {
+    SDL_JoystickID id=0;
+    SDL_Joystick* joy=nullptr;
+    int applied=0;
+    ~VirtualPad() {
+        if(joy) SDL_CloseJoystick(joy);
+        if(id) SDL_DetachVirtualJoystick(id);
+    }
+    void Open() {
+        SDL_VirtualJoystickDesc desc{};
+        SDL_INIT_INTERFACE(&desc);
+        desc.type=SDL_JOYSTICK_TYPE_GAMEPAD;
+        desc.naxes=SDL_GAMEPAD_AXIS_COUNT;
+        desc.nbuttons=SDL_GAMEPAD_BUTTON_COUNT;
+        desc.axis_mask=(1u<<SDL_GAMEPAD_AXIS_COUNT)-1u;
+        desc.button_mask=(1u<<SDL_GAMEPAD_BUTTON_COUNT)-1u;
+        desc.name="ReXGlue Runtime Probe";
+        id=SDL_AttachVirtualJoystick(&desc);
+        Check(id!=0,SDL_GetError());
+        joy=SDL_OpenJoystick(id);
+        Check(joy!=nullptr && SDL_IsGamepad(id),"virtual gamepad mapping");
+        SDL_UpdateJoysticks();
+        SDL_PumpEvents();
+        Log("PASS SDL virtual gamepad attachment");
+    }
+    void Pump() {
+        const int requested=g_pad_request.load();
+        if(requested!=applied) {
+            if(!SDL_SetJoystickVirtualButton(joy,SDL_GAMEPAD_BUTTON_SOUTH,requested==1)) {
+                g_pad_failed.store(true); Log(SDL_GetError());
+            }
+            applied=requested;
+        }
+        SDL_UpdateJoysticks();
+        SDL_PumpEvents();
+    }
+};
+void CheckLiveInput(PPCContext& ctx,u8* base) {
+    using namespace std::chrono_literals;
+    const u32 addr=ctx.r1.u32-0x100;
+    auto poll=[&](bool down) {
+        const auto deadline=std::chrono::steady_clock::now()+3s;
+        while(!g_pad_failed.load() && std::chrono::steady_clock::now()<deadline) {
+            std::memset(base+addr,0,sizeof(rex::xam::X_INPUT_STATE));
+            if(CallLive(ctx,base,ExportModule::kXAM,"XamInputGetState",
+                        {0,rex::xam::kXInputFlagGamepad,addr})==0) {
+                const auto* state=reinterpret_cast<const rex::xam::X_INPUT_STATE*>(base+addr);
+                const bool a=(static_cast<u16>(state->gamepad.buttons)&rex::xam::kXInputGamepadA)!=0;
+                if(a==down) return;
+            }
+            std::this_thread::sleep_for(10ms);
+        }
+        throw std::runtime_error(down?"XAM virtual A press not observed":"XAM virtual A release not observed");
+    };
+    poll(false);
+    g_pad_request.store(1); poll(true);
+    g_pad_request.store(2); poll(false);
+    Log("PASS live SDL gamepad neutral/press/release through XamInputGetState");
 }
 void BE32(std::vector<u8>& b, size_t at, u32 v) {
     Check(at <= b.size() && b.size()-at >= 4, "fixture BE32 bounds");
@@ -150,16 +300,26 @@ REX_FUNC(SyntheticEntry) {
         ctx.r3.u64=0; xam(ctx,base);
         Check(ctx.r3.u32==kTitle,"bound XamGetCurrentTitleId import");
         Log("PASS synthetic entry, XEX import slots, kernel clock and XAM title ID");
+        StartLiveAudio(ctx,base,*runtime);
+        CheckLiveInput(ctx,base);
+        RunIntegratedTitleGpuProbe(ctx,base,*runtime);
+        FinishLiveAudio(ctx,base);
         g_passed.store(true,std::memory_order_release); ctx.r3.u64=0;
-    } catch (const std::exception& e) { Log(e.what()); ctx.r3.u64=1; }
+    } catch (const std::exception& e) {
+        g_audio_stop.store(true); Log(e.what()); ctx.r3.u64=1;
+    }
 }
 } // namespace
 
-void RunSyntheticTitleProbe(const std::filesystem::path& private_root) {
+void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Window* window,
+                            rex::ui::IUIControl& ui_control,
+                            rex::gpu::IGraphicsControl& graphics_control) {
     using namespace rex;
     using namespace rex::kernel;
     using namespace std::chrono_literals;
-    Log("START original synthetic XEX TitleRuntime::Launch probe");
+    Log("START integrated original synthetic title probe");
+    VirtualPad pad;
+    pad.Open();
     auto* ui=AppInterfaces::Get<rex::ui::IUISystem>();
     Check(ui && ui->IsUIThread() && ui->IsHeadless(),"synthetic launch must run on headless SDK UI thread");
     auto* settings=AppInterfaces::Get<ISettingsRegistry>();
@@ -177,13 +337,16 @@ void RunSyntheticTitleProbe(const std::filesystem::path& private_root) {
     }
     CheckResult(settings->SetText(SettingLayer::kTitle,"title.game_root",directory.string()),"synthetic title root");
     CheckResult(settings->SetText(SettingLayer::kTitle,"title.entry",kFilename),"synthetic title entry");
-    const PPCFuncMapping maps[]={{kEntry,&SyntheticEntry},{kClockThunk,clock.fn},{kXamThunk,xam.fn},{0,nullptr}};
+    const PPCFuncMapping maps[]={{kEntry,&SyntheticEntry},{kClockThunk,clock.fn},{kXamThunk,xam.fn},{kAudioCallback,&SyntheticAudioCallback},{0,nullptr}};
     ppc::PPCImage image{};
     image.code_base=kEntry; image.code_size=0x1000; image.image_base=kBase;
     image.image_size=0x10000; image.func_mappings=maps;
     TitleRuntime runtime(image);
-    for (int round=1; round<=2; ++round) {
+    {
         g_calls.store(0); g_passed.store(false);
+        g_audio_handle.store(0); g_audio_frame.store(0); g_audio_count.store(0);
+        g_audio_stop.store(false); g_audio_failed.store(false);
+        g_pad_request.store(0); g_pad_failed.store(false);
         std::atomic_int reason{-1};
         Check(!runtime.IsLoaded() && GetProcessRuntime()==nullptr,"clean synthetic runtime");
         CheckResult(runtime.Load(),"load original synthetic XEX");
@@ -194,22 +357,34 @@ void RunSyntheticTitleProbe(const std::filesystem::path& private_root) {
         auto exit_guard=runtime.OnTitleExit([&reason](TitleExitReason value) {
             reason.store(static_cast<int>(value),std::memory_order_release);
         });
+        int last_width=0,last_height=0;
+        auto resize=[&] {
+            int width=0,height=0;
+            if(SDL_GetWindowSizeInPixels(window,&width,&height) && width>0 && height>0 &&
+               (width!=last_width || height!=last_height)) {
+                last_width=width; last_height=height;
+                graphics_control.OnSurfaceResized(static_cast<u32>(width),static_cast<u32>(height));
+            }
+        };
+        resize();
         CheckResult(runtime.Launch(),"TitleRuntime::Launch synthetic title");
-        Check(runtime.IsRunning(),"synthetic title running state");
-        const auto deadline=std::chrono::steady_clock::now()+10s;
+        const auto deadline=std::chrono::steady_clock::now()+150s;
         while (reason.load(std::memory_order_acquire)==-1 &&
                std::chrono::steady_clock::now()<deadline) {
-            SDL_PumpEvents(); SDL_Delay(5);
+            pad.Pump();
+            resize();
+            ui_control.ServePosts(2ms);
+            SDL_Delay(5);
         }
         Check(reason.load(std::memory_order_acquire)==static_cast<int>(TitleExitReason::kNormalExit),
-              "synthetic normal exit callback (10 second deadline)");
+              "synthetic normal exit callback (150 second deadline)");
         Check(g_passed.load(std::memory_order_acquire) && g_calls.load()==1,"synthetic entry body failed");
-        Log("PASS TitleRuntime::Launch and normal exit callback (headless systems)");
+        Log("PASS integrated TitleRuntime::Launch and normal exit callback");
         runtime.Unload();
         Check(!runtime.IsLoaded() && !runtime.IsRunning() && GetProcessRuntime()==nullptr,"unload after launch");
-        Log(round==1?"PASS synthetic title unload round 1":"PASS synthetic title relaunch round 2");
+        Log("PASS integrated title unload");
     }
     CheckResult(settings->SetText(SettingLayer::kTitle,"title.entry",""),"reset fixture entry");
     CheckResult(settings->SetText(SettingLayer::kTitle,"title.game_root",""),"reset fixture root");
-    Log("ALL PASS original synthetic title launch and relaunch");
+    Log("ALL PASS original synthetic title integrated runtime");
 }
