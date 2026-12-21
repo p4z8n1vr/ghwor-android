@@ -3919,6 +3919,17 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     }
   }
 
+  if (GetVulkanSettings().diagnostic_sync_draw.Get()) {
+    if (!AwaitAllQueueOperationsCompletion() || device_lost_) {
+      return draw_fail("diagnostic_sync_draw");
+    }
+    REXGPU_INFO(
+        "Xenos Vulkan diagnostic draw completed: vertices={} pixel_shader={} vertex_fetch0={}",
+        primitive_processing_result.host_draw_vertex_count,
+        static_cast<u32>(pixel_shader != nullptr),
+        static_cast<u32>((constant_map_vertex.vertex_fetch_bitmap[0] & 1u) != 0));
+  }
+
   return true;
 }
 
