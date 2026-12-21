@@ -29,6 +29,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -56,6 +57,7 @@ void RequireResult(const rex::Result<T>& result, const char* operation) {
 struct LogcatSink final : rex::log::ILogSink {
     std::atomic_bool xenos_presented{false};
     std::atomic_bool xenos_draw_completed{false};
+    std::atomic_bool xenos_background_completed{false};
     void Write(const rex::log::Message& m) override {
         if (m.text.find("Android Xenos Vulkan: vkQueuePresentKHR succeeded") !=
             std::string_view::npos) {
@@ -64,6 +66,10 @@ struct LogcatSink final : rex::log::ILogSink {
         if (m.text.find("Xenos Vulkan diagnostic draw completed: vertices=3 pixel_shader=1 vertex_fetch0=1")
                 != std::string_view::npos) {
             xenos_draw_completed.store(true, std::memory_order_release);
+        }
+        if (m.text.find("Xenos Vulkan diagnostic draw completed: vertices=6 pixel_shader=1 vertex_fetch0=1")
+                != std::string_view::npos) {
+            xenos_background_completed.store(true, std::memory_order_release);
         }
         __android_log_print(ANDROID_LOG_INFO, kTag, "SDK [%.*s] %.*s",
             static_cast<int>(m.category.size()), m.category.empty() ? "" : m.category.data(),
@@ -210,6 +216,18 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
                                                    kernel::kSystemHeapPhysical);
     Require(allocation != 0, "Xenos ring physical allocation");
     PhysicalAllocationGuard allocation_guard{memory, allocation};
+    // One independently allocated, page-aligned 128x128 RGBA8 tiled surface.
+    constexpr u32 kSide = 128;
+    constexpr u32 kFrameBytes = kSide * kSide * 4;
+    const u32 framebuffer = memory.SystemHeapAlloc(kFrameBytes, 0x1000,
+                                                    kernel::kSystemHeapPhysical);
+    Require(framebuffer != 0, "resolve framebuffer allocation");
+    PhysicalAllocationGuard framebuffer_guard{memory, framebuffer};
+    const u32 frame_physical = memory.GetPhysicalAddress(framebuffer);
+    Require((frame_physical & 0xfff) == 0, "resolve framebuffer alignment");
+    auto* frame_bytes = memory.TranslatePhysical<u8*>(frame_physical);
+    Require(frame_bytes != nullptr, "resolve framebuffer translation");
+    std::memset(frame_bytes, 0xA5, kFrameBytes);
     const u32 ring = memory.GetPhysicalAddress(allocation);
     const u32 writeback = ring + 0x1000;
     const u32 target = ring + 0x1100;
@@ -273,17 +291,32 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     // Only original test geometry and shaders; no executable or asset input.
     GuestLog("START Xenos synthetic triangle");
     sink.xenos_draw_completed.store(false, std::memory_order_relaxed);
-    constexpr u32 kSide = 128;
+    sink.xenos_background_completed.store(false, std::memory_order_relaxed);
     const u32 vertex_address = ring + 0x1200;
+    const u32 background_address = ring + 0x1300;
+    const u32 resolve_rect_address = ring + 0x1400;
     const u32 completion = ring + 0x1140;
     put(completion, 0);
     constexpr std::array<float, 12> vertices{
         -0.65f, -0.55f, 0.5f, 1.0f,
          0.65f, -0.55f, 0.5f, 1.0f,
          0.00f,  0.65f, 0.5f, 1.0f};
-    for (u32 i = 0; i < vertices.size(); ++i) {
-        put(vertex_address + i * sizeof(float), std::bit_cast<u32>(vertices[i]));
-    }
+    // Two triangles cover the viewport without depending on uninitialized
+    // EDRAM or the optional render-target clear optimizer.
+    constexpr std::array<float, 24> background_vertices{
+        -1.f, -1.f, 0.5f, 1.f,  1.f, -1.f, 0.5f, 1.f,
+        -1.f,  1.f, 0.5f, 1.f, -1.f,  1.f, 0.5f, 1.f,
+         1.f, -1.f, 0.5f, 1.f,  1.f,  1.f, 0.5f, 1.f};
+    // Resolve rectangle vertices are screen-space float2, not clip-space float4.
+    constexpr std::array<float, 6> resolve_vertices{0.f, 0.f, 128.f, 0.f, 0.f, 128.f};
+    auto store_vertices = [&](u32 address, const auto& data) {
+        for (u32 i = 0; i < data.size(); ++i) {
+            put(address + i * sizeof(float), std::bit_cast<u32>(data[i]));
+        }
+    };
+    store_vertices(vertex_address, vertices);
+    store_vertices(background_address, background_vertices);
+    store_vertices(resolve_rect_address, resolve_vertices);
 
     // All register writes are emitted as Type 0 packets on the already tested
     // ring, rather than reaching inside the driver from the app.
@@ -323,6 +356,10 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     reg(R::PA_SC_WINDOW_OFFSET, 0);
     reg(R::PA_CL_CLIP_CNTL, 0);
     reg(R::PA_SU_SC_MODE_CNTL, 0);
+    // Pixel centers at .5: the viewport and resolve rectangle have exact edges.
+    xenos::reg::PA_SU_VTX_CNTL vertex_control{};
+    vertex_control.pix_center = xenos::PixelCenter::kOGLHalf;
+    reg(R::PA_SU_VTX_CNTL, vertex_control.value);
     reg(R::PA_SC_VIZ_QUERY, 0);
     // Enable all viewport scale/offsets. Shader exports homogeneous XYZW.
     reg(R::PA_CL_VTE_CNTL, 0x43f);
@@ -350,19 +387,21 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     reg(R::VGT_INDX_OFFSET, 0);
     reg(R::VGT_OUTPUT_PATH_CNTL, 0);
 
-    // vf0 = 3 vertices, 4 float components each, in guest big endian memory.
-    xenos::VertexFetch fetch{};
-    fetch.type = xenos::FetchConstantType::kVertex;
-    fetch.address = vertex_address >> 2;
-    fetch.endian = xenos::Endian::k8in32;
-    fetch.size = static_cast<u32>(vertices.size());
-    reg(R::SHADER_CONSTANT_FETCH_00_0, fetch.dword_0);
-    reg(R::SHADER_CONSTANT_FETCH_00_1, fetch.dword_1);
-    // Pixel constant c0: an original teal color, straight RGBA.
-    freg(R::SHADER_CONSTANT_256_X, 0.125f);
-    freg(R::SHADER_CONSTANT_256_Y, 0.8f);
-    freg(R::SHADER_CONSTANT_256_Z, 0.6f);
-    freg(R::SHADER_CONSTANT_256_W, 1.f);
+    auto set_fetch = [&](u32 address, u32 words) {
+        xenos::VertexFetch fetch{};
+        fetch.type = xenos::FetchConstantType::kVertex;
+        fetch.address = address >> 2;
+        fetch.endian = xenos::Endian::k8in32;
+        fetch.size = words;
+        reg(R::SHADER_CONSTANT_FETCH_00_0, fetch.dword_0);
+        reg(R::SHADER_CONSTANT_FETCH_00_1, fetch.dword_1);
+    };
+    auto set_color = [&](float red, float green, float blue) {
+        freg(R::SHADER_CONSTANT_256_X, red);
+        freg(R::SHADER_CONSTANT_256_Y, green);
+        freg(R::SHADER_CONSTANT_256_Z, blue);
+        freg(R::SHADER_CONSTANT_256_W, 1.f);
+    };
 
     // Synthetic Xenos microcode, following the public SDK instruction layouts:
     // VS: exec_end [vfetch_full r1.xyzw, r0.x, vf0; max oPos, r1, r1].
@@ -389,12 +428,24 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     };
     load_shader(xenos::ShaderType::kVertex, vs);
     load_shader(xenos::ShaderType::kPixel, ps);
-    xenos::reg::VGT_DRAW_INITIATOR draw{};
-    draw.prim_type = xenos::PrimitiveType::kTriangleList;
-    draw.source_select = xenos::SourceSelect::kAutoIndex;
-    draw.num_indices = 3;
-    emit(xenos::BuildPacketType3(xenos::PM4_DRAW_INDX_2, 1));
-    emit(draw.value);
+    auto emit_draw = [&](xenos::PrimitiveType type, u32 count) {
+        xenos::reg::VGT_DRAW_INITIATOR draw{};
+        draw.prim_type = type;
+        draw.source_select = xenos::SourceSelect::kAutoIndex;
+        draw.num_indices = count;
+        emit(xenos::BuildPacketType3(xenos::PM4_DRAW_INDX_2, 1));
+        emit(draw.value);
+    };
+    // Draw 1: all 16384 pixels must acquire the dark-blue background.
+    set_fetch(background_address, static_cast<u32>(background_vertices.size()));
+    reg(R::VGT_MAX_VTX_INDX, 5);
+    set_color(16.f / 255.f, 32.f / 255.f, 64.f / 255.f);
+    emit_draw(xenos::PrimitiveType::kTriangleList, 6);
+    // Draw 2: overwrite the center with the original teal test triangle.
+    set_fetch(vertex_address, static_cast<u32>(vertices.size()));
+    reg(R::VGT_MAX_VTX_INDX, 2);
+    set_color(0.125f, 0.8f, 0.6f);
+    emit_draw(xenos::PrimitiveType::kTriangleList, 3);
     emit(xenos::BuildPacketType3(xenos::PM4_EVENT_WRITE_SHD, 3));
     emit(0);
     emit(completion | swap);
@@ -414,6 +465,117 @@ void CheckXenosRing(rex::gpu::IXenosGraphicsDriver& graphics,
     Require(sink.xenos_draw_completed.load(std::memory_order_acquire),
             "synthetic triangle did not complete a real Vulkan draw with both shaders and vf0");
     GuestLog("PASS Xenos synthetic triangle: shader translation, vertex fetch and Vulkan GPU fence");
+
+    Require(sink.xenos_background_completed.load(std::memory_order_acquire),
+            "synthetic background draw did not complete");
+    GuestLog("PASS Xenos background and triangle Vulkan draws");
+
+    // Copy RT0's EDRAM into a guest tiled RGBA8 surface. The SDK's copy mode
+    // interprets vf0 as three float2 screen-space rectangle vertices.
+    GuestLog("START Xenos EDRAM resolve to physical framebuffer");
+    set_fetch(resolve_rect_address, static_cast<u32>(resolve_vertices.size()));
+    mode.edram_mode = xenos::EDRAMMode::kCopy;
+    reg(R::RB_MODECONTROL, mode.value);
+    xenos::reg::RB_COPY_CONTROL copy{};
+    copy.copy_src_select = 0;
+    copy.copy_sample_select = xenos::CopySampleSelect::k0;
+    copy.copy_command = xenos::CopyCommand::kRaw;
+    reg(R::RB_COPY_CONTROL, copy.value);
+    xenos::reg::RB_COPY_DEST_INFO dest{};
+    dest.copy_dest_format = xenos::ColorFormat::k_8_8_8_8;
+    dest.copy_dest_number = xenos::SurfaceNumberFormat::kUnsignedRepeatingFraction;
+    dest.copy_dest_endian = xenos::Endian128::kNone;
+    reg(R::RB_COPY_DEST_INFO, dest.value);
+    xenos::reg::RB_COPY_DEST_PITCH pitch{};
+    pitch.copy_dest_pitch = kSide;
+    pitch.copy_dest_height = kSide;
+    reg(R::RB_COPY_DEST_PITCH, pitch.value);
+    reg(R::RB_COPY_DEST_BASE, frame_physical);
+    emit_draw(xenos::PrimitiveType::kRectangleList, 3);
+
+    const u32 resolve_fence = completion + 4;
+    put(resolve_fence, 0);
+    emit(xenos::BuildPacketType3(xenos::PM4_EVENT_WRITE_SHD, 3));
+    emit(0);
+    emit(resolve_fence | swap);
+    emit(0x7E570004u);
+    graphics.WriteRegister(std::to_underlying(R::CP_RB_WPTR), wptr);
+    const auto resolve_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (get(writeback) != wptr && std::chrono::steady_clock::now() < resolve_deadline) {
+        SDL_PumpEvents();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+        "Xenos resolve: wptr=%u rptr=%u fence=%08x frame=%08x",
+        wptr, get(writeback), get(resolve_fence), frame_physical);
+    Require(get(writeback) == wptr, "EDRAM resolve PM4 timeout");
+    // The full readback copies to guest memory before this release-store fence.
+    Require(get(resolve_fence) == 0x7E570004u, "EDRAM resolve completion fence mismatch");
+
+    using Pixel = std::array<u8, 4>;
+    constexpr Pixel background_rgba{16, 32, 64, 255};
+    constexpr Pixel triangle_rgba{32, 204, 153, 255};
+    auto read_pixel = [&](u32 offset) -> Pixel {
+        return {frame_bytes[offset], frame_bytes[offset + 1],
+                frame_bytes[offset + 2], frame_bytes[offset + 3]};
+    };
+    auto matches = [](const Pixel& actual, const Pixel& expected) {
+        for (size_t i = 0; i < actual.size(); ++i) {
+            const int delta = int(actual[i]) - int(expected[i]);
+            if (delta < -2 || delta > 2) return false;
+        }
+        return true;
+    };
+    auto print_pixel = [&](const char* label, const Pixel& pixel) {
+        __android_log_print(ANDROID_LOG_INFO, kTag, "Xenos pixel %s RGBA=%u,%u,%u,%u",
+            label, unsigned(pixel[0]), unsigned(pixel[1]), unsigned(pixel[2]), unsigned(pixel[3]));
+    };
+    // At 32x32 macro-tile origins, RGBA8 tiled addressing reduces to
+    // (tile_y * pitch_tiles + tile_x) * 4096. This checks known locations
+    // without invoking the GPU's own tiling implementation.
+    auto tile_origin = [&](u32 x, u32 y) {
+        return ((y / 32) * (kSide / 32) + x / 32) * 4096u;
+    };
+    const Pixel center = read_pixel(tile_origin(64, 64));
+    const Pixel top_left = read_pixel(tile_origin(0, 0));
+    const Pixel top_right = read_pixel(tile_origin(96, 0));
+    const Pixel lower_left = read_pixel(tile_origin(0, 96));
+    print_pixel("center", center);
+    print_pixel("top-left", top_left);
+    print_pixel("top-right-tile", top_right);
+    print_pixel("lower-left-tile", lower_left);
+    u32 foreground_count = 0, background_count = 0, unexpected_count = 0;
+    Pixel first_unexpected{};
+    // Tiling permutes the 16384 pixels, so counting all physical words checks
+    // the coverage independently of the intra-tile swizzle.
+    for (u32 offset = 0; offset < kFrameBytes; offset += 4) {
+        const auto pixel = read_pixel(offset);
+        if (matches(pixel, triangle_rgba)) {
+            ++foreground_count;
+        } else if (matches(pixel, background_rgba)) {
+            ++background_count;
+        } else {
+            if (!unexpected_count) first_unexpected = pixel;
+            ++unexpected_count;
+        }
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+        "Xenos framebuffer RGBA8: foreground=%u background=%u unexpected=%u total=%u",
+        foreground_count, background_count, unexpected_count, kSide * kSide);
+    if (unexpected_count) print_pixel("first-unexpected", first_unexpected);
+    Require(matches(center, triangle_rgba), "EDRAM readback center color mismatch");
+    Require(matches(top_left, background_rgba) && matches(top_right, background_rgba) &&
+            matches(lower_left, background_rgba), "EDRAM readback background color mismatch");
+    // Analytical triangle area: (83.2 * 76.8)/2 ~= 3195 pixels (19.5%).
+    // Allow generous variation for different rasterization conventions, but
+    // fail if the triangle is absent, covers the screen, or pixels are stale.
+    Require(foreground_count >= 2750 && foreground_count <= 3650,
+            "EDRAM readback triangle coverage mismatch");
+    Require(unexpected_count == 0, "EDRAM readback contained unexpected pixels");
+    Require(background_count + foreground_count == kSide * kSide,
+            "EDRAM readback did not contain the full framebuffer");
+    GuestLog("PASS Xenos EDRAM resolve and RGBA8 framebuffer readback");
+    GuestLog("PASS Xenos triangle pixel colors and raster coverage");
 }
 
 void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink,
@@ -460,6 +622,11 @@ void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink,
         "gpu.xenos.render_target_draw_clears", "false"), "disable clear substitution");
     RequireResult(settings.SetText(rex::SettingLayer::kTitle,
         "gpu.vulkan.diagnostic_sync_draw", "true"), "enable synchronized draw diagnostic");
+    // Explicitly test the synchronous, non-delayed readback path.
+    RequireResult(settings.SetText(rex::SettingLayer::kTitle,
+        "gpu.xenos.readback_resolve", "full"), "enable full resolve readback");
+    RequireResult(settings.SetText(rex::SettingLayer::kTitle,
+        "gpu.xenos.direct_host_resolve", "false"), "exercise EDRAM dump/resolve path");
 
     rex::NativeWindow surface{};
     surface.type = rex::NativeWindow::Type::kAndroid;
@@ -505,5 +672,5 @@ void RunGuestProbe(SDL_Window* window) {
     rex::kernel::GuestAddressSpace memory;
     CheckGuestMemoryAndDispatch(memory);
     CheckXenosVulkan(window, sink, memory);
-    GuestLog("ALL PASS ReXGlue guest and Xenos draw probe");
+    GuestLog("ALL PASS ReXGlue guest and Xenos framebuffer probe");
 }
