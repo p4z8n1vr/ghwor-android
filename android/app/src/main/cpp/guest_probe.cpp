@@ -22,6 +22,12 @@
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/heap.h>
 #include <rex/kernel/thread_state.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/kernel/export.h>
+#include <rex/kernel/types/thread.h>
+#include <rex/ppc/image.h>
+#include "kernel/kernel_control.h"
+#include "kernel/test_access.h"
 #include <rex/logging/logger.h>
 #include <rex/memory/endian.h>
 #include <rex/ppc/context.h>
@@ -31,6 +37,10 @@
 #include <bit>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <initializer_list>
+#include <string_view>
+#include <vector>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -201,6 +211,207 @@ public:
 private:
     rex::AppSysRequirements requirements_{};
 };
+
+
+// Generic kernel probe, with no executable or source assets. The tool-mode
+// runtime uses the same kernel services as a loaded title; the thread start
+// routines below are original, hand-written PPC ABI functions.
+constexpr rex::u32 kKernelProbeCode = 0x8F000000;
+constexpr rex::u32 kKernelProbeNoSlots = 0xFFFFFFFFu;
+constexpr rex::u32 kKernelProbeTlsSlots = 8;
+std::atomic<rex::u32> kernel_probe_process{0};
+std::atomic_bool kernel_probe_completed{false};
+
+rex::u32 CallKernelProbeExport(PPCContext& ctx, rex::u8* base,
+                              std::string_view name,
+                              std::initializer_list<rex::u64> args = {}) {
+    using namespace rex::kernel;
+    PPCRegister* regs[] = {&ctx.r3, &ctx.r4, &ctx.r5, &ctx.r6,
+                          &ctx.r7, &ctx.r8, &ctx.r9, &ctx.r10};
+    Require(args.size() <= std::size(regs), "kernel probe register argument count");
+    for (auto* reg : regs) reg->u64 = 0;
+    std::size_t i = 0;
+    for (auto value : args) regs[i++]->u64 = value;
+    for (const auto& entry : GetExports(ExportModule::kXboxkrnl)) {
+        if (entry.name != name || !entry.fn) continue;
+        const auto* ordinal = FindByOrdinal(ExportModule::kXboxkrnl, entry.ordinal);
+        Require(ordinal && ordinal->fn == entry.fn && ordinal->name == name,
+                "kernel probe ordinal resolution");
+        ordinal->fn(ctx, base);
+        return ctx.r3.u32;
+    }
+    throw std::runtime_error(std::string("kernel export not found: ") + std::string(name));
+}
+
+// Run on the real guest thread, not the calling SDL thread. Recover the
+// synthetic process from its PCR and verify kernel time and no-TLS semantics.
+REX_FUNC(KernelProbeNoTls) {
+    using namespace rex;
+    using namespace rex::kernel;
+    try {
+        const u32 scratch = ctx.r3.u32;
+        auto* state = ThreadState::Get();
+        Require(state && state->GetRuntime() == GetProcessRuntime() && state->GetThreadID() != 0,
+                "guest ThreadState/runtime binding");
+        Require(ctx.r13.u32 != 0 && ctx.r1.u32 != 0, "guest PCR and stack registers");
+        const auto* pcr = reinterpret_cast<const X_KPCR*>(base + ctx.r13.u32);
+        const u32 thread_address = static_cast<u32>(pcr->prcb_data.current_thread);
+        Require(thread_address != 0, "guest PCR current thread");
+        const auto* thread = reinterpret_cast<const X_KTHREAD*>(base + thread_address);
+        const u32 process = static_cast<u32>(thread->process);
+        Require(process != 0, "guest thread process");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsAlloc") == kKernelProbeNoSlots,
+                "empty synthetic process unexpectedly has TLS slots");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsSetValue", {0, 123}) == 0,
+                "empty process TLS write unexpectedly succeeded");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsGetValue", {0}) == 0,
+                "empty process TLS read must return zero");
+        memory::store_and_swap<u64>(base + scratch, 0);
+        CallKernelProbeExport(ctx, base, "KeQuerySystemTime", {scratch});
+        Require(memory::load_and_swap<u64>(base + scratch) != 0, "guest system time write");
+        kernel_probe_process.store(process, std::memory_order_release);
+        kernel_probe_completed.store(true, std::memory_order_release);
+    } catch (const std::exception& error) {
+        GuestLog(error.what());
+    }
+    ctx.r3.u64 = 0;
+}
+
+REX_FUNC(KernelProbeTlsEvent) {
+    using namespace rex;
+    try {
+        const u32 scratch = ctx.r3.u32;
+        const u32 slot = CallKernelProbeExport(ctx, base, "KeTlsAlloc");
+        Require(slot < kKernelProbeTlsSlots, "synthetic TLS allocation");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsGetValue", {slot}) == 0,
+                "new TLS slot not zeroed");
+        constexpr u32 kValue = 0x51A7BEEF;
+        Require(CallKernelProbeExport(ctx, base, "KeTlsSetValue", {slot, kValue}) == 1,
+                "TLS set failed");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsGetValue", {slot}) == kValue,
+                "TLS round-trip mismatch");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsSetValue", {kKernelProbeTlsSlots, 7}) == 0,
+                "out-of-range TLS write accepted");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsFree", {slot}) == 1,
+                "TLS free failed");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsGetValue", {slot}) == 0,
+                "freed TLS value not cleared");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsAlloc") == slot,
+                "freed TLS index not reusable");
+        Require(CallKernelProbeExport(ctx, base, "KeTlsFree", {slot}) == 1,
+                "TLS second free failed");
+
+        memory::store_and_swap<u32>(base + scratch, 0);
+        memory::store_and_swap<u64>(base + scratch + 8, 0);
+        Require(CallKernelProbeExport(ctx, base, "NtCreateEvent", {scratch, 0, 0, 0}) == 0,
+                "create unsignaled event");
+        const u32 event = memory::load_and_swap<u32>(base + scratch);
+        Require(event != 0, "guest event handle");
+        const u32 unsignaled = CallKernelProbeExport(ctx, base, "NtWaitForSingleObjectEx",
+                                                   {event, 1, 0, scratch + 8});
+        Require(unsignaled == 0x102u, "unsignaled event did not time out");
+        Require(CallKernelProbeExport(ctx, base, "NtSetEvent", {event, 0}) == 0,
+                "signal guest event");
+        Require(CallKernelProbeExport(ctx, base, "NtWaitForSingleObjectEx",
+                                     {event, 1, 0, scratch + 8}) == 0,
+                "signaled event wait");
+        Require(CallKernelProbeExport(ctx, base, "NtClose", {event}) == 0,
+                "close guest event handle");
+        kernel_probe_completed.store(true, std::memory_order_release);
+    } catch (const std::exception& error) {
+        GuestLog(error.what());
+    }
+    ctx.r3.u64 = 0;
+}
+
+struct KernelProbeBinding {
+    rex::kernel::ThreadState* previous = rex::kernel::ThreadState::Get();
+    explicit KernelProbeBinding(rex::kernel::ThreadState* current) {
+        rex::kernel::ThreadState::Bind(current);
+    }
+    ~KernelProbeBinding() { rex::kernel::ThreadState::Bind(previous); }
+};
+
+void RunKernelProbeThread(rex::kernel::TitleRuntime& runtime, PPCContext& host_ctx,
+                          rex::u8* base, rex::u32 scratch, PPCFunc* routine) {
+    using namespace rex;
+    auto thunk = runtime.AllocateThunk(routine);
+    RequireResult(thunk, "allocate guest start thunk");
+    auto mapped = runtime.FindFunction(*thunk);
+    RequireResult(mapped, "resolve guest start thunk");
+    Require(*mapped == routine, "guest start thunk address mismatch");
+    kernel_probe_completed.store(false, std::memory_order_relaxed);
+    memory::store_and_swap<u32>(base + scratch, 0);
+    memory::store_and_swap<u32>(base + scratch + 4, 0);
+    // Give the host an owned thread handle before permitting guest execution.
+    Require(CallKernelProbeExport(host_ctx, base, "ExCreateThread",
+              {scratch, 0x10000, scratch + 4, 0, *thunk, scratch + 0x40, 1}) == 0,
+            "ExCreateThread (suspended)");
+    const u32 handle = memory::load_and_swap<u32>(base + scratch);
+    const u32 tid = memory::load_and_swap<u32>(base + scratch + 4);
+    Require(handle != 0 && tid != 0, "guest thread handle/id");
+    Require(CallKernelProbeExport(host_ctx, base, "NtResumeThread", {handle, 0}) == 0,
+            "NtResumeThread");
+    memory::store_and_swap<u64>(base + scratch + 8, static_cast<u64>(-100000000LL));
+    const u32 joined = CallKernelProbeExport(host_ctx, base, "NtWaitForSingleObjectEx",
+                                             {handle, 1, 0, scratch + 8});
+    Require(joined == 0, "guest thread join (10 second deadline)");
+    Require(CallKernelProbeExport(host_ctx, base, "NtClose", {handle}) == 0,
+            "close guest thread handle");
+    Require(kernel_probe_completed.load(std::memory_order_acquire), "guest thread body failed");
+}
+
+void CheckKernelProbe() {
+    using namespace rex;
+    using namespace rex::kernel;
+    GuestLog("START asset-free TitleRuntime and kernel exports");
+    const ppc::PPCImage empty{};
+    TitleRuntime runtime(empty);
+    // Each round must construct fresh memory, kernel threads and TLS state.
+    for (int round = 1; round <= 2; ++round) {
+        kernel_probe_process.store(0, std::memory_order_relaxed);
+        Require(!runtime.IsLoaded() && GetProcessRuntime() == nullptr,
+                "kernel lifecycle initial state");
+        RequireResult(runtime.Load(), "TitleRuntime::Load (asset-free tool mode)");
+        Require(runtime.IsLoaded() && !runtime.IsRunning() && GetProcessRuntime() == &runtime,
+                "loaded kernel runtime state");
+        GuestLog("PASS TitleRuntime::Load (tool mode, no executable)");
+        Require(!runtime.Load(), "duplicate runtime load accepted");
+        {
+            auto& guest = GetAddressSpace(runtime);
+            auto& dispatcher = GetFunctionDispatcher(runtime);
+            Require(dispatcher.InitializeFunctionTable(kKernelProbeCode, 0x10000,
+                        kKernelProbeCode, 0x100000, true), "kernel probe function table");
+            StartDPCQueue(runtime);
+            const u32 scratch = guest.SystemHeapAlloc(0x100, 0x20);
+            Require(scratch != 0, "kernel probe guest scratch");
+            ThreadState host(0, 0, 0, &guest, &runtime);
+            KernelProbeBinding binding(&host);
+            auto* base = guest.GetVirtualMembase();
+            RunKernelProbeThread(runtime, *host.GetContext(), base, scratch, &KernelProbeNoTls);
+            GuestLog("PASS kernel export ordinals, guest thread create/resume/join and system time");
+            const u32 process_address = kernel_probe_process.load(std::memory_order_acquire);
+            Require(process_address != 0, "synthetic process address missing");
+            auto* process = guest.TryTranslateVirtual<X_KPROCESS*>(
+                process_address, kMemoryProtectRead | kMemoryProtectWrite);
+            Require(process && static_cast<u16>(process->tls_slot_size) == 0,
+                    "synthetic process TLS layout");
+            // Like the SDK TLS unit fixture, install a small synthetic process
+            // slot bitmap before creating a new thread. No XEX header is used.
+            process->tls_slot_size = static_cast<u16>(4 * kKernelProbeTlsSlots);
+            for (auto& bits : process->tls_slot_bitmap) bits = 0;
+            process->tls_slot_bitmap[0] = 0xFF000000u;
+            RunKernelProbeThread(runtime, *host.GetContext(), base, scratch, &KernelProbeTlsEvent);
+            GuestLog("PASS synthetic process TLS allocate/set/get/free/reuse and event wait/signal");
+            guest.SystemHeapFree(scratch);
+        }
+        runtime.Unload();
+        Require(!runtime.IsLoaded() && !runtime.IsRunning() && GetProcessRuntime() == nullptr,
+                "kernel runtime unload state");
+        GuestLog(round == 1 ? "PASS TitleRuntime::Unload round 1" :
+                             "PASS TitleRuntime::Load/Unload round 2");
+    }
+}
 
 struct ActiveDriver {
     std::unique_ptr<rex::IDriver> driver;
@@ -803,12 +1014,47 @@ void RunGuestProbe(SDL_Window* window) {
     auto sink_guard = rex::GetLogger().AddSink(sink);
     rex::Config config;
     config.code_modules = {&app_info};
-    config.modules = {"rexfilesystem", "rexgpu", "rexgpu-xenos-vulkan"};
-    RequireResult(rex::Init(config), "ReXGlue Init");
-    GuestLog("PASS SDK module loader (filesystem, graphics, Xenos Vulkan)");
+    // Follow the SDK's normal module order, while keeping the standalone
+    // Vulkan smoke-test surface (no second SDL window or driver required).
+    config.modules = {"rexfilesystem", "rexhid", "rexapu", "rexui", "rexgpu",
+                      "rexxam", "rexxbdm", "rexkernel", "rexgpu-xenos-vulkan"};
+    std::unique_ptr<char, decltype(&SDL_free)> pref(SDL_GetPrefPath("ReXGlue", "RuntimeProbe"),
+                                                   &SDL_free);
+    Require(pref != nullptr, "SDL private probe directory");
+    const auto root = std::filesystem::path(pref.get()) / "kernel-probe";
+    std::filesystem::create_directories(root / "user");
+    std::filesystem::create_directories(root / "cache");
+    config.select_plugins = [&](rex::IInterfaceFactory& factory,
+                                rex::IInterfaceFactory& private_factory)
+        -> rex::Result<std::vector<std::string>> {
+        auto* kernel = private_factory.Get<rex::kernel::IKernelControl>();
+        auto* settings = factory.Get<rex::ISettingsRegistry>();
+        if (!kernel || !settings) {
+            return rex::Err<std::vector<std::string>>(rex::ErrorCategory::kModule,
+                                                     "missing kernel/settings controls");
+        }
+        kernel->SetControls(private_factory);
+        const std::pair<std::string_view, std::string> values[] = {
+            {"title.entry", ""}, {"title.game_root", ""}, {"title.imports", ""},
+            {"kernel.headless", "true"}, {"app.user_root", (root / "user").string()},
+            {"app.cache_root", (root / "cache").string()},
+            {"app.config_file", (root / "probe.toml").string()},
+        };
+        for (const auto& [name, value] : values) {
+            auto set = settings->SetText(rex::SettingLayer::kTitle, name, value);
+            if (!set) return std::unexpected(set.error());
+        }
+        return std::vector<std::string>{};
+    };
+    RequireResult(rex::Init(config), "ReXGlue Init with kernel services");
+    GuestLog("PASS SDK module loader (filesystem, graphics, Xenos Vulkan, kernel, XAM)");
     CheckVfs();
-    rex::kernel::GuestAddressSpace memory;
-    CheckGuestMemoryAndDispatch(memory);
-    CheckXenosVulkan(window, sink, memory);
-    GuestLog("ALL PASS ReXGlue guest and Xenos swap probe");
+    {
+        rex::kernel::GuestAddressSpace memory;
+        CheckGuestMemoryAndDispatch(memory);
+        CheckXenosVulkan(window, sink, memory);
+    }
+    // The standalone GPU probe releases its guest address space first.
+    CheckKernelProbe();
+    GuestLog("ALL PASS ReXGlue Xenos swap and synthetic kernel probe");
 }
