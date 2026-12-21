@@ -325,7 +325,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
             RunGuestProbe(probe.window);
             log("ALL PASS Android APK runtime probe");
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Runtime test",
-                                     "SDL3, audio, guest memory, PPC ABI, VFS, Xenos framebuffer presentation, kernel lifecycle, guest threads, TLS and events passed.", probe.window);
+                                     "SDL3, audio, Xenos framebuffer, kernel, threads, TLS, events and synthetic title launch, imports and normal exit passed.", probe.window);
         } catch (const std::exception& error) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "FAIL %s", error.what());
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Runtime test failed",

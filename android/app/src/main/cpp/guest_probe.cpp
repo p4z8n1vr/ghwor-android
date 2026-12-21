@@ -1006,6 +1006,8 @@ void CheckXenosVulkan(SDL_Window* window, LogcatSink& sink,
 }
 } // namespace
 
+void RunSyntheticTitleProbe(const std::filesystem::path& private_root);
+
 void RunGuestProbe(SDL_Window* window) {
     GuestLog("START ReXGlue guest probe");
     ProbeAppInfo app_info;
@@ -1056,5 +1058,6 @@ void RunGuestProbe(SDL_Window* window) {
     }
     // The standalone GPU probe releases its guest address space first.
     CheckKernelProbe();
-    GuestLog("ALL PASS ReXGlue Xenos swap and synthetic kernel probe");
+    RunSyntheticTitleProbe(root);
+    GuestLog("ALL PASS ReXGlue Xenos swap, synthetic kernel and title launch probe");
 }

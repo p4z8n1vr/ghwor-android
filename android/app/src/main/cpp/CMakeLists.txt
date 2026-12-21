@@ -10,11 +10,12 @@ set(RUNTIME "${SDK}/out/android-arm64")
 if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
   message(FATAL_ERROR "This host requires Android ARM64")
 endif()
-add_library(main SHARED runtime_probe.cpp guest_probe.cpp "${SDK}/cmake/rexglue_host_alloc_stub.cpp")
+add_library(main SHARED runtime_probe.cpp guest_probe.cpp synthetic_title_probe.cpp "${SDK}/cmake/rexglue_host_alloc_stub.cpp")
 target_include_directories(main PRIVATE
   "${SDK}/include"
   "${SDK}/src" # private kernel test/control interfaces
   "${SDK}/tests/unit/gpu"
+  "${SDK}/thirdparty" # PE fixture header
   "${SDK}/out/build/android-arm64/include"
   "${SDK}/thirdparty/sdl3/include"
   "${SDK}/thirdparty/Vulkan-Headers/include"
