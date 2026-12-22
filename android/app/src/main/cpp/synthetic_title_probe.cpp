@@ -2,6 +2,9 @@
 #include <android/log.h>
 #include <SDL3/SDL.h>
 #include <atomic>
+#include <algorithm>
+#include <array>
+#include <iterator>
 #include <bit>
 #include <cmath>
 #include <thread>
@@ -340,6 +343,247 @@ std::vector<u8> MakeXEX(u16 clock, u16 xam) {
     return b;
 }
 
+// An original, sparse disc-image fixture: one synthetic XEX and a patterned
+// payload starting beyond 4 GiB. The image has no game assets.
+constexpr u32 kDiscSector = 2048;
+constexpr u32 kPayloadSector = 0x200001;
+constexpr u64 kPayloadOffset = u64{kPayloadSector} * kDiscSector;
+constexpr u32 kPayloadBytes = 32u * 1024u * 1024u + 317u;
+constexpr u32 kReadChunk = 512u * 1024u;
+constexpr const char* kPayloadName = "payload.bin";
+
+u8 PayloadByte(u64 offset) {
+    return static_cast<u8>((offset ^ (offset >> 13)) * 0x9E3779B1u ^
+                          (offset >> 8) ^ (offset >> 19));
+}
+
+struct ProbeDiscCleanup {
+    std::filesystem::path path;
+    ~ProbeDiscCleanup() {
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+};
+
+void WriteSyntheticDisc(const std::filesystem::path& path, const std::vector<u8>& xex) {
+    Check(std::filesystem::space(path.parent_path()).available >= 64ull * 1024 * 1024,
+          "need 64 MiB free for sparse disc probe");
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    Check(file.good(), "open synthetic GDFX fixture");
+    auto write_at = [&](u64 where, const u8* bytes, size_t size) {
+        file.seekp(static_cast<std::streamoff>(where), std::ios::beg);
+        Check(file.good(), "synthetic disc seek");
+        file.write(reinterpret_cast<const char*>(bytes), static_cast<std::streamsize>(size));
+        Check(file.good(), "synthetic disc write");
+    };
+    auto le16 = [](u8* dst, u16 v) {
+        dst[0] = static_cast<u8>(v); dst[1] = static_cast<u8>(v >> 8);
+    };
+    auto le32 = [](u8* dst, u32 v) {
+        for (u32 i=0; i<4; ++i) dst[i]=static_cast<u8>(v >> (8*i));
+    };
+    std::array<u8,kDiscSector> descriptor{}, table{};
+    constexpr std::string_view magic="MICROSOFT*XBOX*MEDIA";
+    std::memcpy(descriptor.data(),magic.data(),magic.size());
+    std::memcpy(descriptor.data()+kDiscSector-magic.size(),magic.data(),magic.size());
+    le32(descriptor.data()+20,33);  // root table sector
+    le32(descriptor.data()+24,kDiscSector);
+    auto entry = [&](u32 at, u16 left, u32 sector, u32 bytes, std::string_view name) {
+        Check(name.size()<=255 && at+14+name.size()<=table.size(),"GDFX entry bounds");
+        auto* e=table.data()+at;
+        le16(e,left);
+        le16(e+2,0);
+        le32(e+4,sector);
+        le32(e+8,bytes);
+        e[12]=0x20;
+        e[13]=static_cast<u8>(name.size());
+        std::memcpy(e+14,name.data(),name.size());
+    };
+    // The second entry sorts before the root entry. Links are in 4-byte units.
+    const u32 second=static_cast<u32>((14+std::strlen(kFilename)+3)&~size_t{3});
+    Check(xex.size()<kPayloadOffset-34*kDiscSector,"synthetic XEX too large");
+    entry(0,static_cast<u16>(second/4),34,static_cast<u32>(xex.size()),kFilename);
+    entry(second,0,kPayloadSector,kPayloadBytes,kPayloadName);
+    write_at(32ull*kDiscSector,descriptor.data(),descriptor.size());
+    write_at(33ull*kDiscSector,table.data(),table.size());
+    write_at(34ull*kDiscSector,xex.data(),xex.size());
+    // Seeking creates a hole rather than writing 4 GiB of zeros.
+    std::vector<u8> chunk(kReadChunk);
+    for(u64 offset=0;offset<kPayloadBytes;offset+=chunk.size()) {
+        const size_t count=static_cast<size_t>(std::min<u64>(chunk.size(),kPayloadBytes-offset));
+        for(size_t i=0;i<count;++i) chunk[i]=PayloadByte(offset+i);
+        write_at(kPayloadOffset+offset,chunk.data(),count);
+    }
+    file.close(); Check(file.good(),"close synthetic disc fixture");
+    Check(std::filesystem::file_size(path)==kPayloadOffset+kPayloadBytes,"synthetic disc logical size");
+    __android_log_print(ANDROID_LOG_INFO,"GHWOR",
+        "PASS STREAM sparse GDFX image bytes=%llu payload_offset=%llu payload_bytes=%u",
+        static_cast<unsigned long long>(kPayloadOffset+kPayloadBytes),
+        static_cast<unsigned long long>(kPayloadOffset),kPayloadBytes);
+}
+
+// Execute file I/O through the same Xbox kernel exports used by titles.
+void ProbeDiscRead(PPCContext& ctx,u8* base,TitleRuntime& runtime) {
+    const auto started=std::chrono::steady_clock::now();
+    auto& guest=GetAddressSpace(runtime);
+    const u32 control=guest.SystemHeapAlloc(0x1000,0x1000);
+    const u32 buffer=guest.SystemHeapAlloc(kReadChunk,0x1000);
+    Check(control && buffer,"STREAM guest buffers");
+    const u32 handle_out=control, ansi=control+0x10, attrs=control+0x20,
+              iosb=control+0x30, position=control+0x40, path_addr=control+0x100;
+    std::memset(base+control,0,0x1000);
+    constexpr std::string_view name="game:\\PAYLOAD.BIN";
+    std::memcpy(base+path_addr,name.data(),name.size());
+    auto store32=[&](u32 at,u32 value){memory::store_and_swap<u32>(base+at,value);};
+    memory::store_and_swap<u16>(base+ansi,static_cast<u16>(name.size()));
+    memory::store_and_swap<u16>(base+ansi+2,static_cast<u16>(name.size()+1));
+    store32(ansi+4,path_addr);
+    store32(attrs,0xFFFFFFFDu);  // ObDosDevices
+    store32(attrs+4,ansi);
+    store32(attrs+8,0x40);
+    auto call=[&](std::string_view fn,std::initializer_list<u64> args) {
+        return CallLive(ctx,base,ExportModule::kXboxkrnl,fn,args);
+    };
+    const u32 open_status=call("NtOpenFile",{handle_out,0x80100000u,attrs,iosb,1,0x60});
+    if(open_status) __android_log_print(ANDROID_LOG_ERROR,"GHWOR","STREAM NtOpenFile=%08x",open_status);
+    Check(open_status==0,"STREAM NtOpenFile on synthetic disc");
+    const u32 handle=memory::load_and_swap<u32>(base+handle_out);
+    Check(handle && handle!=0xFFFFFFFFu,"STREAM guest file handle");
+    auto read=[&](u64 offset,u32 requested,bool sequential) {
+        const u32 expected=static_cast<u32>(std::min<u64>(requested,kPayloadBytes-offset));
+        store32(iosb,0xFFFFFFFFu); store32(iosb+4,0xFFFFFFFFu);
+        std::memset(base+buffer,0xA5,requested);
+        memory::store_and_swap<u64>(base+position,offset);
+        const u32 status=call("NtReadFile",{handle,0,0,0,iosb,buffer,requested,sequential?0:position});
+        const u32 bytes=memory::load_and_swap<u32>(base+iosb+4);
+        if(status || bytes!=expected) {
+            __android_log_print(ANDROID_LOG_ERROR,"GHWOR",
+                "STREAM read offset=%llu status=%08x bytes=%u expected=%u",
+                static_cast<unsigned long long>(offset),status,bytes,expected);
+            throw std::runtime_error("STREAM read length/status mismatch");
+        }
+        for(u32 i=0;i<bytes;++i)
+            Check(base[buffer+i]==PayloadByte(offset+i),"STREAM payload byte mismatch");
+        for(u32 i=bytes;i<requested;++i)
+            Check(base[buffer+i]==0xA5,"STREAM short read overwrote tail");
+    };
+    for(u64 offset=0;offset<kPayloadBytes;offset+=kReadChunk) read(offset,kReadChunk,true);
+    // Test EOF at the sequential file position and explicitly seek backwards.
+    const u32 eof=call("NtReadFile",{handle,0,0,0,iosb,buffer,64,0});
+    Check(eof==0xC0000011u,"STREAM expected end-of-file status");
+    constexpr std::array<u64,6> offsets{123,0x1FFFF0,0x700001,0x1000003,0x1F00000,kPayloadBytes-137};
+    for(auto offset:offsets) read(offset,4096,false);
+    Check(call("NtClose",{handle})==0,"STREAM close guest file");
+    guest.SystemHeapFree(buffer); guest.SystemHeapFree(control);
+    const double seconds=std::chrono::duration<double>(std::chrono::steady_clock::now()-started).count();
+    __android_log_print(ANDROID_LOG_INFO,"GHWOR",
+        "PASS STREAM NtReadFile sequential=%u random_reads=%zu EOF=1 verified_MiB_s=%.2f",
+        kPayloadBytes,offsets.size(),double(kPayloadBytes)/(1024*1024)/seconds);
+}
+
+// Original XMA2 silence packets, one 512-sample subframe per encoded frame.
+// Header/tiling/DRC/transform fields are emitted explicitly; all spectral
+// coefficients are absent. This exercises an actual decoder, not a PCM stub.
+void WriteSilentXmaPacket(u8* packet,bool stereo,u32 frames) {
+    std::memset(packet,0,2048);
+    packet[0]=static_cast<u8>(frames<<2);
+    packet[2]=1;  // XMA2 metadata, first frame begins at bit 32.
+    u32 bit=32;
+    auto append=[&](u32 value,u32 count) {
+        Check(bit+count<=2048u*8,"XMA synthetic packet bounds");
+        for(u32 i=count;i>0;--i,++bit)
+            if((value>>(i-1))&1u) packet[bit/8]|=static_cast<u8>(1u<<(7-bit%8));
+    };
+    const u32 length=stereo?36:31;
+    for(u32 f=0;f<frames;++f) {
+        const u32 start=bit;
+        append(length,15);
+        append(1,1); // fixed channel layout
+        append(0,1); // maximum subframe length (512 samples)
+        if(stereo) append(0,1); // no frame postprocessing
+        append(0,8); // DRC
+        append(0,1); // no trim
+        append(0,1); // no extended subframe header
+        append(0,1); // reserved
+        if(stereo) append(2,3); // channel transform header 010 (identity)
+        append(0,stereo?2:1); // no transmitted coefficients
+        append(0,1); // padding
+        append(f+1<frames?1:0,1);
+        Check(bit-start==length,"XMA frame length invariant");
+    }
+}
+
+void ProbeXmaDecode(PPCContext& ctx,u8* base,TitleRuntime& runtime,bool stereo) {
+    auto& guest=GetAddressSpace(runtime);
+    const u32 input=guest.SystemHeapAlloc(4096,4096,kSystemHeapPhysical);
+    const u32 output=guest.SystemHeapAlloc(8192,4096,kSystemHeapPhysical);
+    const u32 control=guest.SystemHeapAlloc(4096,4096);
+    Check(input && output && control,"XMA guest buffers");
+    auto* in=guest.TranslatePhysical<u8*>(guest.GetPhysicalAddress(input));
+    auto* out=guest.TranslatePhysical<u8*>(guest.GetPhysicalAddress(output));
+    Check(in && out,"XMA physical translation");
+    const u32 frames_per_packet=stereo?2:3;
+    WriteSilentXmaPacket(in,stereo,frames_per_packet);
+    WriteSilentXmaPacket(in+2048,stereo,frames_per_packet);
+    std::memset(out,0xA5,8192);
+    std::memset(base+control,0,4096);
+    auto call=[&](std::string_view fn,std::initializer_list<u64> args) {
+        return CallLive(ctx,base,ExportModule::kXboxkrnl,fn,args);
+    };
+    auto ok=[&](std::string_view fn,std::initializer_list<u64> args) {
+        const auto status=call(fn,args);
+        if(status) {
+            __android_log_print(ANDROID_LOG_ERROR,"GHWOR","XMA %.*s status=%08x",
+                int(fn.size()),fn.data(),status);
+            throw std::runtime_error("XMA kernel export failed: "+std::string(fn));
+        }
+    };
+    ok("XMACreateContext",{control});
+    const u32 context=memory::load_and_swap<u32>(base+control);
+    Check(context!=0,"XMA allocated context");
+    // XMA_CONTEXT_INIT: eleven BE32 fields followed by twelve zero loop bytes.
+    const u32 init=control+0x20;
+    const u32 values[]={input,1,input+2048,1,32,output,31,0,
+                        stereo?8u:4u,stereo?1u:0u,3u};
+    for(u32 n=0;n<std::size(values);++n)
+        memory::store_and_swap<u32>(base+init+4*n,values[n]);
+    ok("XMAInitializeContext",{context,init});
+    ok("XMASetInputBuffer0Valid",{context});
+    ok("XMASetInputBuffer1Valid",{context});
+    ok("XMASetOutputBufferValid",{context});
+
+    const auto start=std::chrono::steady_clock::now();
+    ok("XMAEnableContext",{context});
+    // The SDK's kick processes the context inline or on its worker. Locking
+    // with wait=1 ensures inspection occurs only after the decode finishes.
+    ok("XMADisableContext",{context,1});
+    const u32 valid0=call("XMAIsInputBuffer0Valid",{context});
+    const u32 valid1=call("XMAIsInputBuffer1Valid",{context});
+    const u32 write_blocks=call("XMAGetOutputBufferWriteOffset",{context});
+    const u32 read_blocks=call("XMAGetOutputBufferReadOffset",{context});
+    const auto* context_bytes=guest.TranslateVirtual<const u8*>(context);
+    const u32 error=(memory::load_and_swap<u32>(context_bytes+8)>>26)&31u;
+    // This SDK holds a frame of carry for its 192-sample padding compensation.
+    // Six mono or four stereo frames yield five mono or three stereo PCM frames.
+    const u32 expected=(2*frames_per_packet-1)*512*(stereo?2u:1u)*2;
+    __android_log_print(ANDROID_LOG_INFO,"GHWOR",
+        "XMA decode channels=%u input_valid=%u/%u read=%u write=%u error=%u expected_pcm=%u",
+        stereo?2u:1u,valid0,valid1,read_blocks,write_blocks,error,expected);
+    Check(!valid0 && !valid1 && !error,"XMA input consumption or decoder error");
+    Check(read_blocks==0 && write_blocks*256==expected,"XMA decoded PCM size mismatch");
+    for(u32 i=0;i<expected;++i) Check(out[i]==0,"XMA decoded silence is not zero");
+    for(u32 i=expected;i<8192;++i) Check(out[i]==0xA5,"XMA output beyond decoded PCM");
+    ok("XMASetOutputBufferReadOffset",{context,write_blocks});
+    Check(call("XMAGetOutputBufferReadOffset",{context})==write_blocks,"XMA output read offset");
+    ok("XMAReleaseContext",{context});
+    guest.SystemHeapFree(control); guest.SystemHeapFree(output); guest.SystemHeapFree(input);
+    const double elapsed=std::chrono::duration<double,std::milli>(
+        std::chrono::steady_clock::now()-start).count();
+    __android_log_print(ANDROID_LOG_INFO,"GHWOR",
+        "PASS XMA channels=%u rate=48000 packets=2 encoded_frames=%u pcm_bytes=%u elapsed_ms=%.2f",
+        stereo?2u:1u,frames_per_packet*2,expected,elapsed);
+}
+
 PPCFunc* Import(TitleRuntime& runtime,u8* base,u32 slot,u32 expected) {
     u32 addr=memory::load_and_swap<u32>(base+slot);
     Check(addr==expected,"XEX loader did not bind synthetic import value");
@@ -363,6 +607,9 @@ REX_FUNC(SyntheticEntry) {
         Check(ctx.r3.u32==kTitle,"bound XamGetCurrentTitleId import");
         Log("PASS synthetic entry, XEX import slots, kernel clock and XAM title ID");
         StartLiveAudio(ctx,base,*runtime);
+        ProbeDiscRead(ctx,base,*runtime);
+        ProbeXmaDecode(ctx,base,*runtime,false);
+        ProbeXmaDecode(ctx,base,*runtime,true);
         CheckLiveInput(ctx,base);
         RunRuntimeStability(ctx,base,*runtime);
         FinishLiveAudio(ctx,base);
@@ -391,13 +638,9 @@ void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Windo
     const auto data=MakeXEX(clock.ordinal,xam.ordinal);
     const auto directory=private_root/"synthetic-title";
     std::filesystem::create_directories(directory);
-    {
-        std::ofstream file(directory/kFilename,std::ios::binary|std::ios::trunc);
-        Check(file.good(),"open original synthetic fixture");
-        file.write(reinterpret_cast<const char*>(data.data()),static_cast<std::streamsize>(data.size()));
-        file.close(); Check(file.good(),"write original synthetic fixture");
-    }
-    CheckResult(settings->SetText(SettingLayer::kTitle,"title.game_root",directory.string()),"synthetic title root");
+    ProbeDiscCleanup disc{directory/"runtime-stream-probe.iso"};
+    WriteSyntheticDisc(disc.path,data);
+    CheckResult(settings->SetText(SettingLayer::kTitle,"title.game_root",disc.path.string()),"synthetic GDFX title root");
     CheckResult(settings->SetText(SettingLayer::kTitle,"title.entry",kFilename),"synthetic title entry");
     const PPCFuncMapping maps[]={{kEntry,&SyntheticEntry},{kClockThunk,clock.fn},{kXamThunk,xam.fn},{kAudioCallback,&SyntheticAudioCallback},{0,nullptr}};
     ppc::PPCImage image{};
@@ -415,7 +658,7 @@ void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Windo
         Check(runtime.IsLoaded() && !runtime.IsRunning() && runtime.GetTitleID()==kTitle,"synthetic title identity");
         auto entry=runtime.FindFunction(kEntry); CheckResult(entry,"find synthetic entry");
         Check(*entry==&SyntheticEntry,"synthetic main entry mismatch");
-        Log("PASS synthetic XEX loader and mapped title identity");
+        Log("PASS STREAM synthetic XEX loaded directly from GDFX disc image");
         auto exit_guard=runtime.OnTitleExit([&reason](TitleExitReason value) {
             reason.store(static_cast<int>(value),std::memory_order_release);
         });

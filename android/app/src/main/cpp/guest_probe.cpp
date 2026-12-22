@@ -1087,5 +1087,5 @@ void RunGuestProbe(SDL_Window* window) {
     g_live_sink.store(nullptr, std::memory_order_release);
     Require(sink.audio_device_opened.load(std::memory_order_acquire), "SDL audio device open not observed");
     Require(sink.hid_initialized.load(std::memory_order_acquire), "SDL HID initialization not observed");
-    GuestLog("ALL PASS synthetic runtime stability: GPU, audio and input");
+    GuestLog("ALL PASS synthetic disc streaming, XMA and runtime stability");
 }

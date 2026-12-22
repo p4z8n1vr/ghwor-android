@@ -325,7 +325,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
             RunGuestProbe(probe.window);
             log("ALL PASS Android APK runtime probe");
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Runtime test",
-                                     "Stability test: 180 rendered frames, ring wrap, repeated Vulkan presents, continuous audio and 12 input transitions passed.", probe.window);
+                                     "Synthetic disc launch, 32 MiB guest file streaming, mono/stereo XMA decoding and runtime stability passed.", probe.window);
         } catch (const std::exception& error) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "FAIL %s", error.what());
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Runtime test failed",
