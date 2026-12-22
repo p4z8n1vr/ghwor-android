@@ -1009,6 +1009,7 @@ void RunIntegratedTitleGpuProbe(PPCContext& ctx, rex::u8* base,
 
 void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Window* window,
                             rex::ui::IUIControl& ui, rex::gpu::IGraphicsControl& graphics);
+void RunHomebrewTitleProbe(const std::filesystem::path&, rex::ui::IUIControl&);
 
 void RunGuestProbe(SDL_Window* window) {
     GuestLog("START ReXGlue guest probe");
@@ -1083,6 +1084,7 @@ void RunGuestProbe(SDL_Window* window) {
     g_live_sink.store(&sink, std::memory_order_release);
     try {
         RunSyntheticTitleProbe(root, window, *ui_control, *graphics_control);
+        RunHomebrewTitleProbe(root, *ui_control);
     } catch (...) {
         g_live_sink.store(nullptr, std::memory_order_release);
         throw;
