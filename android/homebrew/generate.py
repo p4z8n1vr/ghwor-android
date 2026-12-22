@@ -151,6 +151,24 @@ def write_embedded_fixture(path, fixture):
     path.write_text("\n".join(lines))
 
 
+def write_homebrew_iso(path, executable):
+    """An original GDFX image containing only this project's own PPC program."""
+    sector=2048
+    magic=b"MICROSOFT*XBOX*MEDIA"
+    filename=b"default.xex"
+    image=bytearray((34+(len(executable)+sector-1)//sector)*sector)
+    descriptor=32*sector
+    image[descriptor:descriptor+len(magic)]=magic
+    image[33*sector-len(magic):33*sector]=magic
+    struct.pack_into("<II",image,descriptor+20,33,sector)
+    table=33*sector
+    struct.pack_into("<HHIIBB",image,table,0,0,34,len(executable),0x20,len(filename))
+    image[table+14:table+14+len(filename)]=filename
+    image[34*sector:34*sector+len(executable)]=executable
+    path.write_bytes(image)
+    print(f"Original homebrew GDFX ISO: {path} ({len(image)} bytes)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--rexglue', type=Path, help='Linux host rexglue executable')
@@ -160,6 +178,7 @@ def main():
     fixture = WORK/'homebrew.xex'
     manifest = WORK/'homebrew_manifest.toml'
     fixture.write_bytes(make_fixture())
+    write_homebrew_iso(WORK/'homebrew.iso',fixture.read_bytes())
     manifest.write_text(f"""[project]
 name = "homebrew"
 [entrypoint]

@@ -6,6 +6,7 @@
 #include "ui/ui_control.h"
 #include <SDL3/SDL.h>
 #include <rex/init.h>
+#include <rex/filesystem/file_system_factory.h>
 #include <rex/settings_registry.h>
 #include <rex/kernel/title_runtime.h>
 #include <atomic>
@@ -80,8 +81,8 @@ void RunHomebrewCodegenProbe(rex::kernel::GuestAddressSpace& memory,
 
 // Use the exact original XEX from codegen, and the actual generated PPCImage.
 // No handwritten PPC entrypoint or replacement kernel import.
-void RunHomebrewTitleProbe(const std::filesystem::path& private_root,
-                           rex::ui::IUIControl& ui) {
+static void RunHomebrewTitleProbeImpl(const std::filesystem::path& private_root,
+                           rex::ui::IUIControl& ui,const std::filesystem::path& iso) {
     using namespace rex;
     using namespace rex::kernel;
     using namespace std::chrono_literals;
@@ -99,18 +100,47 @@ void RunHomebrewTitleProbe(const std::filesystem::path& private_root,
     check(settings!=nullptr,"homebrew title settings");
     const auto directory=private_root/"homebrew-codegen";
     const auto path=directory/"homebrew.xex";
-    std::filesystem::create_directories(directory);
     std::vector<u8> bytes(kHomebrewFixtureSize,0);
     for(const auto& b:kHomebrewFixtureBytes) bytes[b.offset]=b.value;
-    {
+    // In ISO mode, ensure every executable byte matches this APK's original
+    // codegen fixture. Never launch another executable with these mappings.
+    if (!iso.empty()) {
+        using namespace rex::filesystem;
+        check(std::filesystem::is_regular_file(iso),"homebrew ISO inaccessible");
+        auto* factory=AppInterfaces::Get<IFileSystemFactory>();
+        check(factory!=nullptr,"homebrew ISO filesystem factory");
+        auto fs=factory->Create();
+        check(bool(fs),"homebrew ISO filesystem");
+        MountEntry mount{};
+        mount.path="\\Device\\HomebrewIso";
+        mount.type=ProviderType::kDiscImage;
+        mount.source=iso;
+        mount.flags=MountFlags::kNone;
+        require(fs->Mount(mount),"mount homebrew ISO read-only");
+        {
+            auto opened=fs->Open(mount.path+"\\default.xex",{.require_file=true});
+            require(opened,"open homebrew ISO default.xex");
+            check(opened->file->GetInfo().size==bytes.size(),"homebrew ISO executable size mismatch");
+            std::vector<u8> actual(bytes.size());
+            auto read=opened->file->Read(actual,0);
+            require(read,"read homebrew ISO executable");
+            check(*read==actual.size() && actual==bytes,
+                  "homebrew ISO executable does not match compiled original program");
+        }
+        require(fs->Unmount(mount.path),"unmount homebrew ISO validation");
+        log("PASS HOMEBREW ISO exact executable match");
+    } else {
+        std::filesystem::create_directories(directory);
         std::ofstream out(path,std::ios::binary|std::ios::trunc);
         check(out.good(),"create embedded original homebrew XEX");
         out.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
         out.close();
         check(out.good(),"write embedded original homebrew XEX");
     }
-    require(settings->SetText(SettingLayer::kTitle,"title.game_root",directory.string()),"homebrew root");
-    require(settings->SetText(SettingLayer::kTitle,"title.entry","homebrew.xex"),"homebrew entry");
+    require(settings->SetText(SettingLayer::kTitle,"title.game_root",
+                              iso.empty()?directory.string():iso.string()),"homebrew root");
+    require(settings->SetText(SettingLayer::kTitle,"title.entry",
+                              iso.empty()?"homebrew.xex":"default.xex"),"homebrew entry");
     {
         TitleRuntime runtime(kPPCImageConfig);
         std::atomic_int reason{-1};
@@ -136,6 +166,7 @@ void RunHomebrewTitleProbe(const std::filesystem::path& private_root,
         check(memory::load_and_swap<u32>(data+(kHomebrewClockSlot-kHomebrewData))==kHomebrewClockThunk,
               "homebrew XEX import slot not bound");
         log("PASS HOMEBREW mapped generated entry, leaf and kernel import");
+        if(!iso.empty()) log("PASS HOMEBREW ISO TitleRuntime loaded directly from disc");
         auto guard=runtime.OnTitleExit([&reason](TitleExitReason value) {
             reason.store(static_cast<int>(value),std::memory_order_release);
         });
@@ -167,5 +198,27 @@ void RunHomebrewTitleProbe(const std::filesystem::path& private_root,
     }
     require(settings->SetText(SettingLayer::kTitle,"title.entry",""),"reset homebrew entry");
     require(settings->SetText(SettingLayer::kTitle,"title.game_root",""),"reset homebrew root");
-    std::filesystem::remove(path);
+    if(iso.empty()) std::filesystem::remove(path);
+}
+
+void RunHomebrewTitleProbe(const std::filesystem::path& private_root,
+                           rex::ui::IUIControl& ui) {
+    RunHomebrewTitleProbeImpl(private_root,ui,{});
+}
+
+bool RunHomebrewIsoIfConfigured(const std::filesystem::path& private_root,
+                               rex::ui::IUIControl& ui) {
+    const char* external=SDL_GetAndroidExternalStoragePath();
+    if(!external) return false;
+    const auto config=std::filesystem::path(external)/"homebrew-iso-path.txt";
+    if(!std::filesystem::exists(config)) return false;
+    std::ifstream input(config);
+    std::string path;
+    if(!std::getline(input,path)) throw std::runtime_error("homebrew ISO path unreadable");
+    if(!path.empty() && path.back()=='\r') path.pop_back();
+    if(path.empty() || path.front()!='/') throw std::runtime_error("homebrew ISO path must be absolute");
+    RunHomebrewTitleProbeImpl(private_root,ui,std::filesystem::path(path));
+    __android_log_print(ANDROID_LOG_INFO,"GHWOR",
+        "ALL PASS HOMEBREW ISO native boot, kernel import, normal exit and unload");
+    return true;
 }

@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-bool RunGuestProbe(SDL_Window* window);
+int RunGuestProbe(SDL_Window* window);
 
 namespace {
 constexpr const char* kTag = "GHWOR";
@@ -322,11 +322,13 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
             log("PASS SDL audio device");
             // Do not attach two Vulkan swapchains to the same Android window.
             probe.release_vulkan();
-            const bool iso_mode = RunGuestProbe(probe.window);
+            const int mode = RunGuestProbe(probe.window);
             log("ALL PASS Android APK runtime probe");
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, iso_mode ? "ISO diagnostic" : "Runtime test",
-                                     iso_mode ? "GDFX mount, filesystem, XEX header and read-only streaming passed."
-                                              : "Native recompiled PPC homebrew title launch, kernel imports, normal exit and runtime regression tests passed.", probe.window);
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,
+                                     mode==2 ? "Homebrew ISO" : mode==1 ? "ISO diagnostic" : "Runtime test",
+                                     mode==2 ? "Original recompiled homebrew booted directly from ISO and exited normally."
+                                             : mode==1 ? "GDFX mount, filesystem, XEX header and read-only streaming passed."
+                                                       : "Native recompiled PPC homebrew title launch, kernel imports, normal exit and runtime regression tests passed.", probe.window);
         } catch (const std::exception& error) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "FAIL %s", error.what());
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Runtime test failed",
