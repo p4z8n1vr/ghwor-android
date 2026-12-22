@@ -50,6 +50,8 @@
 #include <stdexcept>
 #include <string>
 
+void RunHomebrewCodegenProbe(rex::kernel::GuestAddressSpace&, rex::u32, rex::u32);
+
 namespace {
 constexpr const char* kTag = "GHWOR";
 
@@ -210,6 +212,7 @@ void CheckGuestMemoryAndDispatch(rex::kernel::GuestAddressSpace& memory) {
         GuestLog("PASS synthetic PPCFunc dispatcher result=49, stack ABI and context restore");
     }
     Require(memory.DestroyFunctionTable(kCode), "release synthetic function table");
+    RunHomebrewCodegenProbe(memory, allocation, allocation + kAllocationSize - 0x100);
     memory.SystemHeapFree(allocation);
 }
 

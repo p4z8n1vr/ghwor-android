@@ -28,3 +28,12 @@ target_compile_options(main PRIVATE -fno-char8_t -ffp-model=strict -Wall -Wextra
 target_link_directories(main PRIVATE "${RUNTIME}")
 # Gradle stages the SDK libraries into jniLibs, so no duplicate imported targets.
 target_link_libraries(main PRIVATE rexbase rexkernel rexppc SDL3 vulkan log android dl)
+
+# Compiled by ReXGlue on the Linux host from an original PPC homebrew fixture.
+set(HOMEBREW_GENERATED "${ROOT}/android/homebrew/work/generated")
+if(NOT EXISTS "${HOMEBREW_GENERATED}/sources.cmake")
+  message(FATAL_ERROR "Generate original PPC fixture first: python3 android/homebrew/generate.py")
+endif()
+include("${HOMEBREW_GENERATED}/sources.cmake")
+target_sources(main PRIVATE homebrew_codegen_probe.cpp ${GENERATED_SOURCES})
+target_include_directories(main PRIVATE "${HOMEBREW_GENERATED}")
