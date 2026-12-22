@@ -1011,7 +1011,9 @@ void RunSyntheticTitleProbe(const std::filesystem::path& private_root, SDL_Windo
                             rex::ui::IUIControl& ui, rex::gpu::IGraphicsControl& graphics);
 void RunHomebrewTitleProbe(const std::filesystem::path&, rex::ui::IUIControl&);
 
-void RunGuestProbe(SDL_Window* window) {
+bool RunIsoDiagnosticIfConfigured();
+
+bool RunGuestProbe(SDL_Window* window) {
     GuestLog("START ReXGlue guest probe");
     ProbeAppInfo app_info(window);
     LogcatSink sink;
@@ -1075,6 +1077,7 @@ void RunGuestProbe(SDL_Window* window) {
     for (const auto& [name, value] : diagnostic)
         RequireResult(settings->SetText(rex::SettingLayer::kTitle, name, value), "integrated GPU settings");
     GuestLog("PASS SDK live graphics, audio and input drivers initialized");
+    if (RunIsoDiagnosticIfConfigured()) return true;
     CheckVfs();
     {
         rex::kernel::GuestAddressSpace memory;
@@ -1093,4 +1096,5 @@ void RunGuestProbe(SDL_Window* window) {
     Require(sink.audio_device_opened.load(std::memory_order_acquire), "SDL audio device open not observed");
     Require(sink.hid_initialized.load(std::memory_order_acquire), "SDL HID initialization not observed");
     GuestLog("ALL PASS synthetic disc streaming, XMA and runtime stability");
+    return false;
 }
