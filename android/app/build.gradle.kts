@@ -54,6 +54,12 @@ android {
         java.srcDir(sdk.resolve("thirdparty/sdl3/android-project/app/src/main/java"))
         jniLibs.srcDir(runtimeJni.get().asFile)
     }
+    if (!ghworRecomp) {
+        // Only the standalone diagnostic APK needs the legacy storage permission.
+        buildTypes.forEach {
+            sourceSets.getByName(it.name).manifest.srcFile("src/runtimeTest/AndroidManifest.xml")
+        }
+    }
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 tasks.named("preBuild").configure { dependsOn(stageRuntime) }
