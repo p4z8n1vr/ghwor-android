@@ -17,6 +17,11 @@ int RunGuestProbe(SDL_Window* window);
 
 namespace {
 constexpr const char* kTag = "GHWOR";
+constexpr const char* kRuntimeSuccess =
+#if GHWOR_RECOMP
+    "GHWoR ARM64 function registration and record reads passed. The game was not started.\n\n"
+#endif
+    "Native recompiled PPC homebrew title launch, kernel imports, normal exit and runtime regression tests passed.";
 void log(const char* value) { __android_log_print(ANDROID_LOG_INFO, kTag, "%s", value); }
 void check(bool ok, const char* where) {
     if (!ok) throw std::runtime_error(where);
@@ -328,7 +333,7 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
                                      mode==2 ? "Homebrew ISO" : mode==1 ? "ISO diagnostic" : "Runtime test",
                                      mode==2 ? "Original recompiled homebrew booted directly from ISO and exited normally."
                                              : mode==1 ? "GDFX mount, filesystem, XEX header and read-only streaming passed."
-                                                       : "Native recompiled PPC homebrew title launch, kernel imports, normal exit and runtime regression tests passed.", probe.window);
+                                                       : kRuntimeSuccess, probe.window);
         } catch (const std::exception& error) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "FAIL %s", error.what());
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Runtime test failed",

@@ -51,6 +51,9 @@
 #include <string>
 
 void RunHomebrewCodegenProbe(rex::kernel::GuestAddressSpace&, rex::u32, rex::u32);
+#if GHWOR_RECOMP
+void RunGhworCodegenProbe(rex::kernel::GuestAddressSpace&, rex::u32, rex::u32);
+#endif
 
 namespace {
 constexpr const char* kTag = "GHWOR";
@@ -213,6 +216,9 @@ void CheckGuestMemoryAndDispatch(rex::kernel::GuestAddressSpace& memory) {
     }
     Require(memory.DestroyFunctionTable(kCode), "release synthetic function table");
     RunHomebrewCodegenProbe(memory, allocation, allocation + kAllocationSize - 0x100);
+#if GHWOR_RECOMP
+    RunGhworCodegenProbe(memory, allocation, allocation + kAllocationSize - 0x100);
+#endif
     memory.SystemHeapFree(allocation);
 }
 
