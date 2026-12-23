@@ -10,8 +10,8 @@ set(RUNTIME "${SDK}/out/android-arm64")
 if(NOT ANDROID OR NOT ANDROID_ABI STREQUAL "arm64-v8a")
   message(FATAL_ERROR "This host requires Android ARM64")
 endif()
-add_library(main SHARED runtime_probe.cpp guest_probe.cpp synthetic_title_probe.cpp iso_diagnostic.cpp "${SDK}/cmake/rexglue_host_alloc_stub.cpp")
-target_include_directories(main PRIVATE
+add_library(rex_android INTERFACE)
+target_include_directories(rex_android INTERFACE
   "${SDK}/include"
   "${SDK}/src" # private kernel test/control interfaces
   "${SDK}/tests/unit/gpu"
@@ -23,11 +23,15 @@ target_include_directories(main PRIVATE
   "${SDK}/thirdparty/simde/simde"
   "${SDK}/thirdparty/spdlog/include"
   "${SDK}/thirdparty/tomlplusplus/include")
-target_compile_definitions(main PRIVATE REX_PHYSICAL_OFFSET_IN_CODE=0)
-target_compile_options(main PRIVATE -fno-char8_t -ffp-model=strict -Wall -Wextra)
-target_link_directories(main PRIVATE "${RUNTIME}")
+target_compile_definitions(rex_android INTERFACE REX_PHYSICAL_OFFSET_IN_CODE=0)
+target_compile_options(rex_android INTERFACE -fno-char8_t -ffp-model=strict)
+target_link_directories(rex_android INTERFACE "${RUNTIME}")
 # Gradle stages the SDK libraries into jniLibs, so no duplicate imported targets.
-target_link_libraries(main PRIVATE rexbase rexkernel rexppc SDL3 vulkan log android dl)
+target_link_libraries(rex_android INTERFACE rexbase rexkernel rexppc log)
+
+add_library(main SHARED runtime_probe.cpp guest_probe.cpp synthetic_title_probe.cpp iso_diagnostic.cpp "${SDK}/cmake/rexglue_host_alloc_stub.cpp")
+target_compile_options(main PRIVATE -Wall -Wextra)
+target_link_libraries(main PRIVATE rex_android SDL3 vulkan android dl)
 
 # Compiled by ReXGlue on the Linux host from an original PPC homebrew fixture.
 set(HOMEBREW_GENERATED "${ROOT}/android/homebrew/work/generated")
@@ -37,3 +41,8 @@ endif()
 include("${HOMEBREW_GENERATED}/sources.cmake")
 target_sources(main PRIVATE homebrew_codegen_probe.cpp ${GENERATED_SOURCES})
 target_include_directories(main PRIVATE "${HOMEBREW_GENERATED}")
+
+option(GHWOR_RECOMP "Statically recompile the local GHWoR executable for ARM64" OFF)
+if(GHWOR_RECOMP)
+  include(ghwor_recomp.cmake)
+endif()

@@ -1,6 +1,7 @@
 plugins { id("com.android.application") }
 
 val sdk = rootProject.projectDir.parentFile.resolve("thirdparty/rexglue-sdk")
+val ghworRecomp = providers.gradleProperty("ghworRecomp").orElse("false").get().toBooleanStrict()
 val runtimeNames = listOf(
     "libSDL3.so", "librexbase.so", "librexppc.so", "librexfilesystem.so",
     "librexkernel.so", "librexxam.so", "librexxbdm.so", "librexapp.so",
@@ -30,7 +31,10 @@ android {
         versionName = "0.1.0-dev"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
-            cmake { arguments += "-DANDROID_STL=c++_shared" }
+            cmake {
+                arguments += "-DANDROID_STL=c++_shared"
+                arguments += "-DGHWOR_RECOMP=$ghworRecomp"
+            }
         }
     }
     compileOptions {
