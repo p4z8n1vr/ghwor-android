@@ -137,7 +137,7 @@ request to a submodule targets `main`, and the game's pull request records the s
   The existing hooks stay where they are.
 - **After every codegen** (a change to `ghwor_functions.toml`, a hook file or the code generator), run recomp-tools'
   `tools/codegen/check_switch.mjs` (every switch table decoded) and `tools/codegen/msr_sites.py --project <repo>`.
-  `ghwor_functions.toml` sets `skip_msr = true`, so the XDK's inline Interlocked operations run as the host's atomics
+  `ghwor_analysis.toml` sets `skip_msr = true`, so the XDK's inline Interlocked operations run as the host's atomics
   without the SDK's global lock; `msr_sites.py` checks by address that each of those sites is still a reserved load
   and store only, and fails when one is not.
 - **Settings:** a new option is off by default and leaves the game as it was; its default goes in `src/startup.cpp`.

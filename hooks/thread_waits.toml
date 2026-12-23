@@ -1,0 +1,30 @@
+# Polling loops shared by src/thread_waits.cpp and the Android host.
+# Each host supplies its own wait implementation.
+
+[[midasm_hook]]
+address = 0x825FF264   # li r4,0 (sub_825FF208: a job worker with an empty queue, before WaitForSingleObject(event, 0))
+name = "GHWoRJobWaitHook"
+
+[[midasm_hook]]
+address = 0x8242C51C   # cmplwi cr6,r3,0 (sub_8242C450: while (sub_825528E0(0x82A81CF8) != 0) {})
+name = "GHWoRFrameWaitHook"
+registers = ["r3"]
+
+[[midasm_hook]]
+address = 0x8242AC1C   # cmplw cr6,r11,r10 (sub_8242ABE8: while (frames[24] == frames[20]) {}, waiting for the render thread)
+name = "GHWoRRenderWaitHook"
+registers = ["r11", "r10"]
+
+[[midasm_hook]]
+address = 0x825841B0   # cmpld cr6,r3,r11 (sub_825840F0: until the vertical blank counter reaches the next value)
+name = "GHWoRVblankWaitHook"
+registers = ["r3", "r11"]
+
+[[midasm_hook]]
+address = 0x825842F8   # cmpld cr6,r3,r30 (sub_825840F0: until the other counter reaches the frame's last vertical blank)
+name = "GHWoRVblankWait2Hook"
+registers = ["r3", "r30"]
+
+[[midasm_hook]]
+address = 0x822D5D60   # mflr r12 (entry of sub_822D5D60: a check of a wait for the GPU, its condition still false)
+name = "GHWoRGpuWaitHook"

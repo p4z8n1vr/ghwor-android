@@ -1,0 +1,53 @@
+# Shared analyzer corrections and codegen settings for default.xex.
+
+# The C runtime's setjmp and longjmp (sub_82798F90 saves f14-f31, r13-r31, v64-v127, r1, LR and CR in the jmp_buf;
+# sub_82798C70 unwinds to it and loads them back), the same code as GH5's (179 and 197 instructions, identical). The
+# codegen turns calls to them into the host's setjmp and longjmp, keyed by the guest jmp_buf; translated as plain
+# functions, longjmp would load the registers and return to its caller instead of jumping. Only the image decoders use
+# them, as in GH5: libjpeg (sub_826D0590: setjmp at its error manager + 144, where its error function sub_826CF640
+# longjmps back) and libpng (sub_826D07B0, sub_826E35B0: setjmp at the start of the png struct, longjmp from
+# sub_826E1808 and sub_826CF708).
+setjmp_address = 0x82798F90
+longjmp_address = 0x82798C70
+
+# Codegen: the registers no call passes on are local variables of each function, not fields of the PPCContext, so
+# the compiler keeps them in host registers and the __savegprlr/__restgprlr helpers are elided, as in GH5, GH Van
+# Halen, KameoRecomp, GRAWRecomp and POTCAWERecomp. non_argument_as_local (r0, r2, r11, r12) stays off: the SEH funclets
+# read r12, which the SDK does not pass them. The non-volatile vector registers stay in the context (SDK change 42), as
+# in GH5 and GH Van Halen, whose compiler passes values to its callees in them outside the calling convention (GH5's
+# v92: vor128 v92,v12,v12, then a callee's vmsum4fp128 v63,v92,v0). That pattern was not found here (no vor128 into
+# v92, nor GH5's functions), but this is the safe setting.
+non_volatile_as_local = true
+non_volatile_vectors_as_local = false
+cr_as_local = true
+ctr_as_local = true
+xer_as_local = true
+reserved_as_local = true
+# The XDK's inline Interlocked operations disable one core's interrupts around their lwarx / stwcx. (mfmsr rX,
+# mtmsrd r13, ..., mtmsrd rX). By default the codegen takes the SDK's process-wide recursive mutex for these
+# instructions. skip_msr emits nothing for them, so each site is the host's atomic
+# operation alone. That is the console's meaning: the pair stopped interrupts on one core, never the other cores, so
+# the game's code never had these operations excluded from each other, only each made atomic. recomp-tools'
+# tools/codegen/msr_sites.py checks it by address after every codegen: 172 sites in 105 functions, each one reserved
+# load and store with register arithmetic, compares and branches, and mfmsr's register read by its restores only. The
+# SDK's own users of the lock on guest words (critical sections, spin locks, SLists) use the host's atomics; its
+# object headers' handle stash relies on the guest never writing those words, with the lock as without it.
+skip_msr = true
+
+[functions]
+# The functions that call setjmp keep their registers in the context (share_registers): the host longjmp returns
+# into their C++ frame, and the codegen restores the context it saved at the setjmp, not local variables. The guest
+# longjmp loaded r14-r31 with their values at the setjmp. None of them calls longjmp itself, so their ends (from
+# .pdata) do not move.
+0x826D0590 = { share_registers = true }   # libjpeg's guard
+0x826D07B0 = { share_registers = true }   # libpng's guards
+0x826E35B0 = { share_registers = true }
+# Branch (b) targets that the automatic analysis did not assign to any function (the first build, 2026-11-01). All
+# are small functions reached only through tail calls, each right after an unconditional end (bctr): virtual call
+# thunks (lwz r11,0(r3) / lwz r10,N(r11) / mtctr / bctr) and setters. Their callers forward to a member (lwz r3,N(r3),
+# a null check, then b), as GH5's.
+0x8259EE08 = {}   # branched to from 0x825AA590 (virtual call thunk, slot 104)
+0x8259EE18 = {}   # branched to from 0x825AA4C4 (virtual call thunk, slot 120)
+0x8259EEA8 = {}   # branched to from 0x825AA684 (virtual call thunk, slot 168)
+0x82409F18 = {}   # branched to from 0x82543410 (stores r4 at +144, a flag at +104 of r4 from the byte at +136)
+0x8260B160 = {}   # branched to from 0x8246CFAC and 0x8246CFC8 (sets the byte at +241)

@@ -1,21 +1,10 @@
-# ghwor_functions.toml - Manual corrections for the analyzer (default.xex): functions it missed, [[switch_tables]] the
-# codegen mistranslates and [[midasm_hook]]s into src/. KameoRecomp's kameo_functions.toml, POTCAWERecomp's
-# potcawe_functions.toml and GRAWRecomp's yeti_functions.toml have examples of each. The hooks are GH5's
-# (GH5Recomp's gh5_functions.toml), each found here by a function matcher over both executables' instruction indexes
+# Desktop hooks for default.xex. The shared analyzer settings live in ghwor_analysis.toml.
+# The hooks are GH5's (GH5Recomp's gh5_functions.toml), each found here by a function matcher over both instruction indexes
 # and checked instruction by instruction (docs/technical/fixes-from-gh5.md).
 
-# The C runtime's setjmp and longjmp (sub_82798F90 saves f14-f31, r13-r31, v64-v127, r1, LR and CR in the jmp_buf;
-# sub_82798C70 unwinds to it and loads them back), the same code as GH5's (179 and 197 instructions, identical). The
-# codegen turns calls to them into the host's setjmp and longjmp, keyed by the guest jmp_buf; translated as plain
-# functions, longjmp would load the registers and return to its caller instead of jumping. Only the image decoders use
-# them, as in GH5: libjpeg (sub_826D0590: setjmp at its error manager + 144, where its error function sub_826CF640
-# longjmps back) and libpng (sub_826D07B0, sub_826E35B0: setjmp at the start of the png struct, longjmp from
-# sub_826E1808 and sub_826CF708).
-setjmp_address = 0x82798F90
-longjmp_address = 0x82798C70
-
 # A feature's or a fix's hooks in a file of their own (docs/technical/development.md, "Contributing").
-includes = ["hooks/song_sync.toml", "hooks/perf_measure.toml", "hooks/lighting_job.toml", "hooks/draw_stamps.toml",
+includes = ["ghwor_analysis.toml", "hooks/thread_waits.toml",
+            "hooks/song_sync.toml", "hooks/perf_measure.toml", "hooks/lighting_job.toml", "hooks/draw_stamps.toml",
             "hooks/note_effects.toml", "hooks/gameplay.toml", "hooks/imported_characters.toml",
             "hooks/cloth_step.toml", "hooks/imported_venues.toml", "hooks/screen_fx.toml",
             "hooks/imported_songs.toml", "hooks/game_memory.toml", "hooks/song_sort.toml", "hooks/song_lists.toml", "hooks/song_search.toml",
@@ -23,80 +12,18 @@ includes = ["hooks/song_sync.toml", "hooks/perf_measure.toml", "hooks/lighting_j
             "hooks/lyrics.toml", "hooks/hit_engine.toml", "hooks/ingame_menu.toml",
             "hooks/hit_window_band.toml", "hooks/script_pools.toml"]
 
-# Codegen: the registers no call passes on are local variables of each function, not fields of the PPCContext, so
-# the compiler keeps them in host registers and the __savegprlr/__restgprlr helpers are elided, as in GH5, GH Van
-# Halen, KameoRecomp, GRAWRecomp and POTCAWERecomp. non_argument_as_local (r0, r2, r11, r12) stays off: the SEH funclets
-# read r12, which the SDK does not pass them. The non-volatile vector registers stay in the context (SDK change 42), as
-# in GH5 and GH Van Halen, whose compiler passes values to its callees in them outside the calling convention (GH5's
-# v92: vor128 v92,v12,v12, then a callee's vmsum4fp128 v63,v92,v0). That pattern was not found here (no vor128 into
-# v92, nor GH5's functions), but this is the safe setting.
-non_volatile_as_local = true
-non_volatile_vectors_as_local = false
-cr_as_local = true
-ctr_as_local = true
-xer_as_local = true
-reserved_as_local = true
-# The XDK's inline Interlocked operations disable one core's interrupts around their lwarx / stwcx. (mfmsr rX,
-# mtmsrd r13, ..., mtmsrd rX). By default the codegen turns the three into the SDK's process-wide recursive mutex,
-# which on four cores took 10.7 % of a core at 60 FPS and 21.7 % at 120 in a song, the job workers a fifth of their
-# time (local_docs/72, Phase 1 step 1.1b). skip_msr emits nothing for them, so each site is the host's atomic
-# operation alone. That is the console's meaning: the pair stopped interrupts on one core, never the other cores, so
-# the game's code never had these operations excluded from each other, only each made atomic. recomp-tools'
-# tools/codegen/msr_sites.py checks it by address after every codegen: 172 sites in 105 functions, each one reserved
-# load and store with register arithmetic, compares and branches, and mfmsr's register read by its restores only. The
-# SDK's own users of the lock on guest words (critical sections, spin locks, SLists) use the host's atomics; its
-# object headers' handle stash relies on the guest never writing those words, with the lock as without it.
-skip_msr = true
-
-[functions]
-# The functions that call setjmp keep their registers in the context (share_registers): the host longjmp returns
-# into their C++ frame, and the codegen restores the context it saved at the setjmp, not local variables. The guest
-# longjmp loaded r14-r31 with their values at the setjmp. None of them calls longjmp itself, so their ends (from
-# .pdata) do not move.
-0x826D0590 = { share_registers = true }   # libjpeg's guard
-0x826D07B0 = { share_registers = true }   # libpng's guards
-0x826E35B0 = { share_registers = true }
-# Branch (b) targets that the automatic analysis did not assign to any function (the first build, 2026-11-01). All
-# are small functions reached only through tail calls, each right after an unconditional end (bctr): virtual call
-# thunks (lwz r11,0(r3) / lwz r10,N(r11) / mtctr / bctr) and setters. Their callers forward to a member (lwz r3,N(r3),
-# a null check, then b), as GH5's.
-0x8259EE08 = {}   # branched to from 0x825AA590 (virtual call thunk, slot 104)
-0x8259EE18 = {}   # branched to from 0x825AA4C4 (virtual call thunk, slot 120)
-0x8259EEA8 = {}   # branched to from 0x825AA684 (virtual call thunk, slot 168)
-0x82409F18 = {}   # branched to from 0x82543410 (stores r4 at +144, a flag at +104 of r4 from the byte at +136)
-0x8260B160 = {}   # branched to from 0x8246CFAC and 0x8246CFC8 (sets the byte at +241)
-
 # The game's threads wait without spinning (src/thread_waits.cpp): four loops checked a condition again and
 # again and kept a core at 100 % each (the three job workers, the main thread at the start of a frame and while
 # it waits for the render thread, the render thread waiting for the vertical blank). Each hook spins briefly and then
 # sleeps between checks; ghwor_wait_sleep_us = 0 disables them. With ghwor_wait_smart (on) the workers block on the job
 # event, the render thread sleeps until shortly before the vertical blank, and the main thread waiting for a job group
 # (sub_82551028) watches the group's counts between passes instead of taking the queue's lock again at once.
-[[midasm_hook]]
-address = 0x825FF264   # li r4,0 (sub_825FF208: a job worker with an empty queue, before WaitForSingleObject(event, 0))
-name = "GHWoRJobWaitHook"
 # A job queued pulses the manual-reset job event (sub_82550CA0), which woke every waiting worker for one job: with
 # ghwor_job_wake_one the hook wakes one waiting worker itself and the pulse is skipped.
 [[midasm_hook]]
 address = 0x82550CA0   # lis r11,-32088 (sub_82550CA0: lwz r3,-7012(r11), the job event at 0x82A7E49C; b sub_826C31D8, PulseEvent)
 name = "GHWoRJobPulseHook"
 return_on_true = true
-[[midasm_hook]]
-address = 0x8242C51C   # cmplwi cr6,r3,0 (sub_8242C450: while (sub_825528E0(0x82A81CF8) != 0) {})
-name = "GHWoRFrameWaitHook"
-registers = ["r3"]
-[[midasm_hook]]
-address = 0x8242AC1C   # cmplw cr6,r11,r10 (sub_8242ABE8: while (frames[24] == frames[20]) {}, waiting for the render thread)
-name = "GHWoRRenderWaitHook"
-registers = ["r11", "r10"]
-[[midasm_hook]]
-address = 0x825841B0   # cmpld cr6,r3,r11 (sub_825840F0: until the vertical blank counter reaches the next value)
-name = "GHWoRVblankWaitHook"
-registers = ["r3", "r11"]
-[[midasm_hook]]
-address = 0x825842F8   # cmpld cr6,r3,r30 (sub_825840F0: until the other counter reaches the frame's last vertical blank)
-name = "GHWoRVblankWait2Hook"
-registers = ["r3", "r30"]
 # The game's two callbacks advance the counters those loops wait on: an event set right after each advance wakes the
 # waiting render thread at once (src/thread_waits.cpp).
 [[midasm_hook]]
@@ -109,11 +36,6 @@ name = "GHWoRVblankSignalHook"
 address = 0x825510C4   # lwz r11,0(r31) (sub_82551028: the main thread waiting for a job group, after a pass)
 name = "GHWoRJobGroupWaitHook"
 registers = ["r31", "r30"]
-# The D3D library's six waits for the GPU (fences, the present, ...) call sub_822D5D60 for every check: at 120 FPS
-# the render thread spent half its time there (GH Van Halen).
-[[midasm_hook]]
-address = 0x822D5D60   # mflr r12 (entry of sub_822D5D60: a check of a wait for the GPU, its condition still false)
-name = "GHWoRGpuWaitHook"
 
 # Songs in sync with their audio (src/timer.cpp): the engine's timer replaces the 50,000,000 Hz that
 # KeQueryPerformanceFrequency reports by the original console's real timebase rate, 49,875,000; the SDK's timebase
