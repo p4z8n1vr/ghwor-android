@@ -22,10 +22,10 @@ include("${GHWOR_GENERATED}/sources.cmake")
 
 # Each image defines xstart, kPPCImageConfig and its own rexguest section.
 # Keep these local to libghwor so the homebrew in libmain stays independent.
-add_library(ghwor SHARED ghwor_codegen_probe.cpp ${GENERATED_SOURCES})
+add_library(ghwor SHARED ghwor_codegen_probe.cpp ghwor_title.cpp ${GENERATED_SOURCES})
 set_target_properties(ghwor PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(ghwor PRIVATE "${GHWOR_GENERATED}")
-target_link_libraries(ghwor PRIVATE rex_android)
+target_link_libraries(ghwor PRIVATE rex_android z)
 include("${SDK}/cmake/rexglue_recomp_options.cmake")
 rexglue_recomp_options(ghwor_options ghwor_optimized)
 target_compile_options(ghwor PRIVATE ${ghwor_options})
