@@ -1,3 +1,4 @@
+# Android supplies its own implementation of the shared polling hooks.
 [project]
 name = "ghwor"
 sdk_version = "0.14.0"
@@ -6,4 +7,4 @@ game_root = "../assets"
 [entrypoint]
 file_path = "../assets/default.xex"
 out_directory_path = "../generated/android"
-includes = ["../ghwor_analysis.toml", "../ghwor_functions_auto.toml"]
+includes = ["../ghwor_analysis.toml", "../hooks/thread_waits.toml", "../ghwor_functions_auto.toml"]

@@ -12,7 +12,7 @@ if(NOT ghwor_sha256 STREQUAL "609844c39ad575dd9532ad3898a7342aa1ec2f11fb4e9a2692
 endif()
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   "${REXGLUE_HOST}" "${GHWOR_XEX}" "${GHWOR_MANIFEST}"
-  "${ROOT}/ghwor_analysis.toml"
+  "${ROOT}/ghwor_analysis.toml" "${ROOT}/hooks/thread_waits.toml"
   "${ROOT}/ghwor_functions_auto.toml")
 execute_process(
   COMMAND "${REXGLUE_HOST}" codegen "${GHWOR_MANIFEST}" --threads 2
@@ -22,7 +22,7 @@ include("${GHWOR_GENERATED}/sources.cmake")
 
 # Each image defines xstart, kPPCImageConfig and its own rexguest section.
 # Keep these local to libghwor so the homebrew in libmain stays independent.
-add_library(ghwor SHARED ghwor_codegen_probe.cpp ghwor_title.cpp ${GENERATED_SOURCES})
+add_library(ghwor SHARED ghwor_codegen_probe.cpp ghwor_title.cpp ghwor_waits.cpp ${GENERATED_SOURCES})
 set_target_properties(ghwor PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 target_include_directories(ghwor PRIVATE "${GHWOR_GENERATED}")
 target_link_libraries(ghwor PRIVATE rex_android z)
