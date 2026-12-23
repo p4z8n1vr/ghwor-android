@@ -9,9 +9,11 @@
  * @modified    Tom Clay & Rien Gupta, 2026 - Adapted for ReXGlue runtime (POSIX + macOS)
  */
 
+#include <charconv>
 #include <format>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <vector>
 
 #include <fcntl.h>
@@ -97,6 +99,24 @@ class PosixMappedMemory : public MappedMemory {
 
 std::unique_ptr<MappedMemory> MappedMemory::Open(const std::filesystem::path& path, Mode mode,
                                                  size_t offset, size_t length) {
+#if REX_PLATFORM_ANDROID
+  // The document picker grants access to an open descriptor. Keep the grant
+  // alive in the app and give each read-only mapping its own copy. Reopening
+  // the underlying storage path may require unrelated storage permissions.
+  constexpr std::string_view prefix = "/proc/self/fd/";
+  std::string_view name = path.native();
+  if (mode == Mode::kRead && name.starts_with(prefix)) {
+    name.remove_prefix(prefix.size());
+    int fd = -1;
+    const auto* end = name.data() + name.size();
+    const auto parsed = std::from_chars(name.data(), end, fd);
+    if (parsed.ec == std::errc{} && parsed.ptr == end && fd >= 0) {
+      const int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+      if (copy < 0) return nullptr;
+      return PosixMappedMemory::WrapFileDescriptor(copy, mode, offset, length);
+    }
+  }
+#endif
   int open_flags = 0;
   switch (mode) {
     case Mode::kRead:
