@@ -29,6 +29,7 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "0.1.0-dev"
+        manifestPlaceholders["appLabel"] = if (ghworRecomp) "GHWoR" else "GHWoR Android Runtime Test"
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
             cmake {

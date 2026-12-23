@@ -1,4 +1,7 @@
 #include <SDL3/SDL.h>
+#if GHWOR_RECOMP
+#include "ghwor_android.h"
+#endif
 #include <vulkan/vulkan.h>
 #include <SDL3/SDL_vulkan.h>
 #include <android/log.h>
@@ -8,12 +11,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-int RunGuestProbe(SDL_Window* window);
+int RunGuestProbe(SDL_Window* window, const std::filesystem::path& game_iso);
 
 namespace {
 constexpr const char* kTag = "GHWOR";
@@ -76,11 +80,14 @@ struct Probe {
         if (window) SDL_DestroyWindow(window);
     }
 
-    void present() {
-        window = SDL_CreateWindow("Runtime test", 1280, 720,
+    void open() {
+        window = SDL_CreateWindow("GHWoR", 1280, 720,
                                   SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
         check(window != nullptr, SDL_GetError());
         log("PASS SDL window");
+    }
+
+    void present() {
         Uint32 extension_count = 0;
         const char* const* extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
         check(extensions != nullptr && extension_count, SDL_GetError());
@@ -302,6 +309,36 @@ struct Probe {
         log("PASS Vulkan frame presentation");
     }
 };
+void RunHost(Probe& probe) {
+    probe.open();
+#if GHWOR_RECOMP
+    auto disc = SelectGhworDisc(probe.window);
+    if (!disc) return;
+    if (!disc->path.empty()) {
+        SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
+        RunGuestProbe(probe.window, disc->path);
+        return;
+    }
+#endif
+    probe.present();
+    SDL_AudioSpec spec{};
+    spec.freq = 48000;
+    spec.channels = 2;
+    spec.format = SDL_AUDIO_F32;
+    auto audio = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
+    check(audio != 0, SDL_GetError());
+    SDL_CloseAudioDevice(audio);
+    log("PASS SDL audio device");
+    // Do not attach two Vulkan swapchains to the same Android window.
+    probe.release_vulkan();
+    const int mode = RunGuestProbe(probe.window, {});
+    log("ALL PASS Android APK runtime probe");
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,
+        mode == 2 ? "Homebrew ISO" : mode == 1 ? "ISO diagnostic" : "Runtime test",
+        mode == 2 ? "Original recompiled homebrew booted directly from ISO and exited normally."
+                  : mode == 1 ? "GDFX mount, filesystem, XEX header and read-only streaming passed."
+                              : kRuntimeSuccess, probe.window);
+}
 } // namespace
 
 extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
@@ -316,27 +353,10 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int, char**) {
     {
         Probe probe;
         try {
-            probe.present();
-            SDL_AudioSpec spec{};
-            spec.freq = 48000;
-            spec.channels = 2;
-            spec.format = SDL_AUDIO_F32;
-            auto audio = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
-            check(audio != 0, SDL_GetError());
-            SDL_CloseAudioDevice(audio);
-            log("PASS SDL audio device");
-            // Do not attach two Vulkan swapchains to the same Android window.
-            probe.release_vulkan();
-            const int mode = RunGuestProbe(probe.window);
-            log("ALL PASS Android APK runtime probe");
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,
-                                     mode==2 ? "Homebrew ISO" : mode==1 ? "ISO diagnostic" : "Runtime test",
-                                     mode==2 ? "Original recompiled homebrew booted directly from ISO and exited normally."
-                                             : mode==1 ? "GDFX mount, filesystem, XEX header and read-only streaming passed."
-                                                       : kRuntimeSuccess, probe.window);
+            RunHost(probe);
         } catch (const std::exception& error) {
             __android_log_print(ANDROID_LOG_ERROR, kTag, "FAIL %s", error.what());
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Runtime test failed",
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GHWoR",
                                      error.what(), probe.window);
             result = 1;
         }

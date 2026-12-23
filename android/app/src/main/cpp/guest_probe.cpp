@@ -1,4 +1,7 @@
-// Asset-free SDK smoke test. The PPC function below is a synthetic fixture.
+// Shared ReXGlue startup for the Android runtime tests and the GHWoR disc.
+#if GHWOR_RECOMP
+#include "ghwor_android.h"
+#endif
 #include <android/log.h>
 #include <android/native_window.h>
 #include <SDL3/SDL.h>
@@ -1020,8 +1023,9 @@ void RunHomebrewTitleProbe(const std::filesystem::path&, rex::ui::IUIControl&);
 bool RunIsoDiagnosticIfConfigured();
 bool RunHomebrewIsoIfConfigured(const std::filesystem::path&, rex::ui::IUIControl&);
 
-int RunGuestProbe(SDL_Window* window) {
-    GuestLog("START ReXGlue guest probe");
+int RunGuestProbe(SDL_Window* window, const std::filesystem::path& game_iso) {
+    const bool game = !game_iso.empty();
+    GuestLog(game ? "START GHWoR disc" : "START ReXGlue guest probe");
     ProbeAppInfo app_info(window);
     LogcatSink sink;
     auto sink_guard = rex::GetLogger().AddSink(sink);
@@ -1031,10 +1035,10 @@ int RunGuestProbe(SDL_Window* window) {
     // The SDK creates and owns the live drivers. The host supplies one SDL surface.
     config.modules = {"rexfilesystem", "rexhid", "rexapu", "rexui", "rexgpu",
                       "rexxam", "rexxbdm", "rexkernel"};
-    std::unique_ptr<char, decltype(&SDL_free)> pref(SDL_GetPrefPath("ReXGlue", "RuntimeProbe"),
+    std::unique_ptr<char, decltype(&SDL_free)> pref(SDL_GetPrefPath("ReXGlue", game ? "GHWoR" : "RuntimeProbe"),
                                                    &SDL_free);
-    Require(pref != nullptr, "SDL private probe directory");
-    const auto root = std::filesystem::path(pref.get()) / "kernel-probe";
+    Require(pref != nullptr, "SDL private directory");
+    const auto root = std::filesystem::path(pref.get()) / (game ? "41560883" : "kernel-probe");
     std::filesystem::create_directories(root / "user");
     std::filesystem::create_directories(root / "cache");
     rex::ui::IUIControl* ui_control = nullptr;
@@ -1061,17 +1065,43 @@ int RunGuestProbe(SDL_Window* window) {
             {"title.entry", ""}, {"title.game_root", ""}, {"title.imports", ""},
             {"kernel.headless", "true"}, {"app.user_root", (root / "user").string()},
             {"app.cache_root", (root / "cache").string()},
-            {"app.config_file", (root / "probe.toml").string()},
+            {"app.config_file", (root / (game ? "ghwor.toml" : "probe.toml")).string()},
         };
         for (const auto& [name, value] : values) {
             auto set = settings->SetText(rex::SettingLayer::kTitle, name, value);
             if (!set) return std::unexpected(set.error());
+        }
+        if (game) {
+            // Match GHWoR's controller and FMOD timing defaults from src/startup.cpp.
+            const std::pair<std::string_view, std::string_view> defaults[] = {
+                {"hid.gamepad_subtype", "6"}, {"hid.gamepad_guitar_layout", "gh3"},
+                {"kernel.signin_guests", "true"}, {"kernel.signin_ui_cancel", "true"},
+                {"apu.callback_min_interval_us", "3000"}, {"apu.max_queued_frames", "4"},
+                {"apu.keep_time", "true"}, {"gpu.xenos.render_target_draw_clears", "false"},
+                {"gpu.xenos.clear_memory_page_state", "false"},
+            };
+            for (const auto& [name, value] : defaults) {
+                auto set = settings->SetText(rex::SettingLayer::kTitle, name, value);
+                if (!set) return std::unexpected(set.error());
+            }
         }
         return std::vector<std::string>{"rexgpu-xenos-vulkan", "rexapu-sdl3", "rexhid-sdl3"};
     };
     RequireResult(rex::Init(config), "ReXGlue Init with kernel services");
     auto* gfx = rex::AppInterfaces::Get<rex::gpu::IGraphicsSystem>();
     Require(gfx && gfx->HasDriver(), "live graphics driver unavailable");
+#if GHWOR_RECOMP
+    if (game) {
+        // The host owns the SDL window. The SDK presenter has no size until
+        // we supply one, and opening the file picker can drain resize events.
+        int width = 0, height = 0;
+        Require(SDL_GetWindowSizeInPixels(window, &width, &height) && width > 0 && height > 0,
+                "GHWoR window size unavailable");
+        graphics_control->OnSurfaceResized(width, height);
+        RunGhworGame(game_iso, *ui_control, *graphics_control, sink.xenos_guest_presented);
+        return 0;
+    }
+#endif
     auto* settings = rex::AppInterfaces::Get<rex::ISettingsRegistry>();
     Require(settings != nullptr, "integrated settings registry");
     const std::pair<std::string_view, std::string> diagnostic[] = {
